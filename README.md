@@ -430,6 +430,30 @@ bus with the right settings:
   **Support the mechanism before stopping: Stop immediately removes support
   torque.** See [model provenance and computed parameters](public/axis3/README.md).
 
+- **Other → Hex-Meow Motor Test** runs the pendulum bench on motors with the
+  Hex-Meow CANopen firmware. Connect the CAN adapter, then select a heartbeat
+  entry or enter the motor's node ID (1–127). The host defaults to node 10 and
+  must have a different ID. Choose the link timing used by the motor. SocketCAN
+  uses the interface timing configured on the host.
+
+  Selection checks the node's live object dictionary without requiring a
+  manufacturer ID, then configures volatile PDOs for the test. Position is
+  relative to the shaft angle at selection. Capture the stationary downward
+  reference before torque-accuracy or zero-gravity runs. Test presets and the
+  180 mm pendulum model are shared with Standard MIT. Torque uses the motor's
+  reported peak and feedback in permille, with a factory correction factor of
+  1. Speed comes from shaft-position changes and the motor's timestamps. Runs
+  have a separate history with JSON and CSV export. Disconnect stops the motor
+  and releases the adapter.
+
+  In **Pendulum tests**, the **Single-point position & torque** preset holds
+  one signed angle from the captured downward reference using MIT Kp and Kd,
+  with zero target velocity and zero feedforward torque. Enter the end mass,
+  uniform arm mass and lever length. The result compares drive feedback with
+  the holding torque at the measured angle,
+  `(end_mass + arm_mass / 2) × g × length × sin(angle_from_down)`, and reports
+  the signed difference over settled samples.
+
 - **Other → Standard MIT Motor Control** — a separate app for 11-bit standard-frame
   motors with the EL05-compatible MIT format. It has its own connection, IPC
   commands, operator heartbeat, CAN ownership and experiment history. Native

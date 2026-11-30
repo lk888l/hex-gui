@@ -109,6 +109,26 @@ test("protocol and quantization survive JSON and CSV exports; old records keep n
   assert.equal(feedbackVelocityBits({ protocol: "StandardMit" }), 12);
 });
 
+test("HexMeow exports retain position-derived velocity, selected torque limit and confirmed motion state", () => {
+  const data = run();
+  data.protocol = "HexMeow";
+  data.torque_limit_nm = 4;
+  delete data.feedback_velocity_bits;
+  const feedback = data.samples[0];
+  assert.equal(controlFeedbackEligible(feedback, data), false);
+  feedback.status_code = 2;
+  assert.equal(controlFeedbackEligible(feedback, data), true);
+  feedback.fault_bits = 1;
+  assert.equal(controlFeedbackEligible(feedback, data), false);
+  const exported = JSON.parse(experimentJson(data));
+  assert.equal(exported.protocol, "HexMeow");
+  assert.equal(exported.torque_limit_nm, 4);
+  assert.equal(exported.feedback_velocity_resolution_rad_s, null);
+  assert.equal(exported.feedback_velocity_bits, null);
+  assert.equal(exported.torque_feedback_range_nm, undefined);
+  assert.equal(normalizeExperimentFeedbackVelocity(data).changed, false);
+});
+
 test("command cadence follows send evidence and cannot be inferred from protocol or faster feedback", () => {
   const data = run();
   data.samples = Array.from({ length: 501 }, (_, i) => ({ ...sample(i * 0.002, i),

@@ -3,7 +3,7 @@ import { Alert, Card, Collapse, Descriptions, Empty, Segmented, Space, Table, Ta
 import ReactECharts from "echarts-for-react";
 import type { El05ExperimentData, El05ExperimentStatus, El05Protocol } from "../el05Api";
 import { LEGACY_HISTORY_KEY, readWorkspaceHistory, writeWorkspaceHistory } from "../motorWorkspaceHistory";
-import { analyzeExperiment, deriveExperimentSamples, EL05_TORQUE_UNIT, experimentTorqueLimitNm, staticFrictionPasses } from "../el05Experiment";
+import { analyzeExperiment, deriveExperimentSamples, EL05_TORQUE_UNIT, experimentTorqueLimitNm, staticFrictionPasses, validateSinglePointRecording } from "../el05Experiment";
 import { LEGACY_VELOCITY_ANALYSIS_NOTE, normalizeExperimentFeedbackVelocity } from "../el05Velocity";
 import { feedbackVelocityBits } from "../el05Protocol";
 import { torqueAccuracyModelLabel, validateTorqueAccuracyRecording } from "../el05TorqueAccuracy";
@@ -92,14 +92,18 @@ function parseExperimentValue(parsed: any): { data: El05ExperimentData; analysis
   if (!data?.status || !Array.isArray(data.samples) || !data.samples.length || data.samples.length > 250_000) {
     throw new Error("JSON needs status and 1–250000 telemetry samples / JSON 需要 status 和 1–250000 条遥测数据");
   }
-  if (data.protocol != null && !["Native", "StandardMit"].includes(data.protocol)) {
+  if (data.protocol != null && !["Native", "StandardMit", "HexMeow"].includes(data.protocol)) {
     throw new Error("Unsupported motor protocol / 不支持的电机协议");
   }
-  const expectedBits = data.protocol === "StandardMit" ? 12 : 16;
+  const expectedBits = feedbackVelocityBits({ protocol: data.protocol });
+  if (data.protocol === "HexMeow" && data.torque_limit_nm != null
+    && (!Number.isFinite(data.torque_limit_nm) || data.torque_limit_nm <= 0 || data.torque_limit_nm > 6)) {
+    throw new Error("Invalid bench torque limit / 无效的测试转矩上限");
+  }
   if (data.feedback_velocity_bits != null && data.feedback_velocity_bits !== expectedBits) {
     throw new Error("Feedback bit width does not match protocol / 反馈位宽与协议不一致");
   }
-  const kinds = ["Record", "VelocitySteps", "TorqueRamp", "StaticTorque", "TorqueAccuracy", "PositionSteps", "SineSweep", "Impedance", "Backdrive", "ThermalHold", "SlowTriangle", "StaticFriction"];
+  const kinds = ["Record", "VelocitySteps", "TorqueRamp", "StaticTorque", "TorqueAccuracy", "SinglePointHold", "PositionSteps", "SineSweep", "Impedance", "Backdrive", "ThermalHold", "SlowTriangle", "StaticFriction"];
   if (!kinds.includes(data.status.config?.kind)) throw new Error("Missing or unsupported experiment configuration / 缺少或不支持的测试配置");
   const config = data.status.config;
   const numeric = ["duration_s", "velocity_rad_s", "torque_nm", "kd", "max_temperature_c"];
@@ -114,6 +118,7 @@ function parseExperimentValue(parsed: any): { data: El05ExperimentData; analysis
     throw new Error("Invalid pendulum geometry / 摆锤几何或参考角数据无效");
   }
   validateTorqueAccuracyRecording(data);
+  validateSinglePointRecording(data);
   const validateSample = (sample: any) => {
     if (!sample || ![sample.t_s, sample.sequence, sample.unwrapped_position_rad, sample.velocity_rad_s, sample.torque_nm, sample.temperature_c].every(Number.isFinite)) {
       throw new Error("Invalid telemetry sample / 遥测样本包含缺失或无效的数值");
@@ -213,9 +218,12 @@ export function staticFrictionStatusText(status: El05ExperimentStatus, zh: boole
 export function experimentReport(data: El05ExperimentData, analysis: ExperimentAnalysis, name: string, zh: boolean, reduced = false): string {
   const tr = (cn: string, en: string) => zh ? cn : en;
   const geometry = data.status.config?.pendulum;
+  const protocol = data.protocol === "HexMeow"
+    ? tr("Hex-Meow CANopen · 速度由位置差分计算", "Hex-Meow CANopen · position-derived velocity")
+    : `${data.protocol === "StandardMit" ? "Standard MIT (11-bit CAN)" : "RobStride native (29-bit CAN)"} · ${feedbackVelocityBits(data)}-bit ${tr("速度反馈", "velocity feedback")}`;
   const lines = [`# ${name}`, "", `${tr("导出时间", "Exported")}: ${new Date().toISOString()}`, "",
     `${tr("电机", "Motor")}: ${data.motor_id ?? "—"} · UID ${data.uid ?? "—"}`,
-    `${tr("协议", "Protocol")}: ${data.protocol === "StandardMit" ? "Standard MIT (11-bit CAN)" : "RobStride native (29-bit CAN)"} · ${feedbackVelocityBits(data)}-bit ${tr("速度反馈", "velocity feedback")}`,
+    `${tr("协议", "Protocol")}: ${protocol}`,
     `${tr("力矩单位", "Torque unit")}: ${EL05_TORQUE_UNIT} (N·m) · ${tr("理论保持力矩、驱动反馈与指令使用相同单位", "Theoretical holding torque, drive feedback and commands use the same unit")}`,
     `${tr("工况", "Experiment")}: ${data.status.config?.kind ?? "—"} · ${data.status.elapsed_s.toFixed(3)} s · ${data.samples.length} ${tr("保留样本", "retained samples")}`,
     `${tr("状态", "Status")}: ${data.status.static_friction ? staticFrictionStatusText(data.status, zh) : data.status.reason ?? (data.status.active ? tr("进行中", "Running") : tr("完成", "Complete"))}`, "",
@@ -260,7 +268,10 @@ export function experimentReport(data: El05ExperimentData, analysis: ExperimentA
 export function El05ExperimentResults({ data, analysis, zh, reduced }: { data: El05ExperimentData | null; analysis: ExperimentAnalysis | null; zh: boolean; reduced?: boolean }) {
   const tr = (cn: string, en: string) => zh ? cn : en;
   const [chart, setChart] = useState("motion");
-  useEffect(() => { setChart(data?.status.config?.kind === "StaticFriction" ? "friction" : data?.status.config?.kind === "TorqueAccuracy" ? "torque" : "motion"); }, [data?.status.config?.kind]);
+  useEffect(() => {
+    const kind = data?.status.config?.kind;
+    setChart(kind === "StaticFriction" ? "friction" : kind === "TorqueAccuracy" || kind === "SinglePointHold" ? "torque" : "motion");
+  }, [data?.status.config?.kind]);
   const chartOption = useMemo(() => {
     if (!data?.samples.length) return {};
     if (chart === "accuracy" || chart === "scale") {
@@ -360,6 +371,11 @@ export function El05ExperimentResults({ data, analysis, zh, reduced }: { data: E
       add(tr("目标位置", "Target position"), derived.map(sample => sample.target_position_rad != null ? sample.target_position_rad - origin : null));
       add(tr("速度", "Velocity"), samples.map(sample => sample.velocity_rad_s), 1);
       add(tr("目标速度", "Target velocity"), samples.map(sample => sample.target?.kind === "Mit" ? sample.target.velocity_rad_s : null), 1);
+    } else if (chart === "torque" && data.status.config?.kind === "SinglePointHold") {
+      units = [EL05_TORQUE_UNIT];
+      add(tr("驱动反馈力矩", "Drive feedback torque"), samples.map(s => s.torque_nm));
+      add(tr("实测角理论保持力矩", "Gravity torque at measured angle"), derived.map(d => d.gravity_torque_nm));
+      add(tr("反馈 − 理论", "Feedback − theory"), derived.map(d => d.single_point_error_nm ?? null));
     } else if (chart === "torque") {
       units = [EL05_TORQUE_UNIT, "A"];
       add(tr("驱动反馈力矩", "Drive feedback torque"), samples.map(sample => sample.torque_nm));
@@ -412,7 +428,7 @@ export function El05ExperimentResults({ data, analysis, zh, reduced }: { data: E
     <Segmented value={chart} onChange={value => setChart(String(value))} options={[
       ...(data.status.config?.kind === "StaticFriction" ? [{ value: "friction", label: tr("小角度静摩擦标定", "Small-angle static friction") }] : []),
       ...(data.status.config?.kind === "TorqueAccuracy" ? [{ value: "accuracy", label: tr("反馈 / 理论力矩", "Feedback / theory") }, { value: "scale", label: tr("反馈比值 / 力矩", "Feedback ratio / torque") }] : []),
-      { value: "motion", label: tr("位置 / 速度", "Position / velocity") }, { value: "torque", label: tr("转矩 / 电流", "Torque / current") },
+      { value: "motion", label: tr("位置 / 速度", "Position / velocity") }, { value: "torque", label: data.status.config?.kind === "SinglePointHold" ? tr("力矩对比", "Torque comparison") : tr("转矩 / 电流", "Torque / current") },
       { value: "error", label: tr("跟踪误差", "Tracking errors") }, { value: "thermal", label: tr("温升", "Temperature") }, ...(data.status.config?.kind === "SineSweep" ? [{ value: "frequency", label: tr("频率响应", "Frequency response") }] : []), ...(data.status.config?.kind === "StaticTorque" ? [{ value: "static", label: tr("转矩 / Iq 标定", "Torque / Iq fit") }] : [])]} />
     {chart === "frequency" && !analysis.frequency_response?.points.length && <Typography.Paragraph type="secondary" className="el05-experiment-notes">{analysis.frequency_response?.reason ?? tr("可辨识的完整周期不足，暂无法提取频率响应。", "Insufficient identifiable complete cycles for a frequency response.")}</Typography.Paragraph>}
     {chart === "torque" && data.status.config?.kind === "StaticTorque" && <Typography.Paragraph type={data.status.config.pendulum?.zero_measured ? "secondary" : "warning"} className="el05-experiment-notes">{data.status.config.pendulum?.zero_measured

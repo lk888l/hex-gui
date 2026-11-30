@@ -2,10 +2,12 @@ import type { El05Protocol } from "./el05Api.ts";
 
 export const LEGACY_HISTORY_KEY = "hexmeow.el05.pendulum-history.v2";
 export const MIT_HISTORY_KEY = "hexmeow.standard-mit.pendulum-history.v1";
+export const HEX_MEOW_HISTORY_KEY = "hexmeow.motor-test.pendulum-history.v1";
 type StorageAccess = Pick<Storage, "getItem" | "setItem">;
 type StoredRun = { data?: { protocol?: El05Protocol } };
 
 export function historyKey(protocol: El05Protocol): string {
+  if (protocol === "HexMeow") return HEX_MEOW_HISTORY_KEY;
   return protocol === "StandardMit" ? MIT_HISTORY_KEY : LEGACY_HISTORY_KEY;
 }
 
@@ -29,6 +31,7 @@ function migrateMitHistory(storage: StorageAccess): void {
 }
 
 export function readWorkspaceHistory(protocol: El05Protocol, storage: StorageAccess): unknown[] {
+  if (protocol === "HexMeow") return readArray(storage, historyKey(protocol)).filter(record => matches(record, protocol));
   try { migrateMitHistory(storage); } catch { /* Read the untouched legacy source below. */ }
   const key = protocol === "StandardMit" && storage.getItem(MIT_HISTORY_KEY) == null ? LEGACY_HISTORY_KEY : historyKey(protocol);
   return readArray(storage, key).filter(record => matches(record, protocol));
@@ -36,6 +39,6 @@ export function readWorkspaceHistory(protocol: El05Protocol, storage: StorageAcc
 
 export function writeWorkspaceHistory(protocol: El05Protocol, records: StoredRun[], storage: StorageAccess): void {
   // A failed migration must prevent an overwrite that would lose old MIT runs.
-  migrateMitHistory(storage);
+  if (protocol !== "HexMeow") migrateMitHistory(storage);
   storage.setItem(historyKey(protocol), JSON.stringify(records.filter(record => matches(record, protocol))));
 }

@@ -690,7 +690,7 @@ async fn standard_all_eleven_pendulum_modes_record_with_standard_wire_metadata()
         );
         let data = app.experiment_data();
         assert_eq!(data.protocol, El05Protocol::StandardMit);
-        assert_eq!(data.feedback_velocity_bits, 12);
+        assert_eq!(data.feedback_velocity_bits, Some(12));
         assert!(data.samples.len() >= 2, "{kind:?}: no continuous samples");
         assert!(data.parameters.is_empty() && data.uid.is_none() && data.version.is_none());
         assert!(data.samples.iter().all(|s| s.status_code == 0

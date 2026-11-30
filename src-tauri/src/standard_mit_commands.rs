@@ -39,7 +39,10 @@ pub async fn mit_connect(
     protocol: Option<El05Protocol>,
 ) -> CmdResult<El05State> {
     let protocol = protocol.unwrap_or(El05Protocol::StandardMit);
-    if protocol == El05Protocol::Native {
+    if !matches!(
+        protocol,
+        El05Protocol::StandardMit | El05Protocol::Rs05CanFd
+    ) {
         return Err("Select Standard MIT or RS05 CAN FD for this workspace".into());
     }
     connect_workspace(
@@ -49,6 +52,7 @@ pub async fn mit_connect(
         host_id,
         protocol,
         manual_extensions,
+        (protocol == El05Protocol::Rs05CanFd).then_some(crate::el05::RS05_DATA_BITRATE),
     )
     .await
 }

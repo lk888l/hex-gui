@@ -465,6 +465,22 @@ export const TUTORIALS: Record<string, Slide[]> = {
       },
     },
   ],
+  hexMeowTest: [
+    {
+      title: { en: "Connect and select the test motor", zh: "连接并选择待测电机" },
+      body: {
+        en: "Open the CAN interface and choose the drive’s Classic CAN or CAN FD bitrate. Use the host's CANopen node ID (default 0x0A). Choose the motor's node from the observed traffic or enter its ID from 1 to 127. Select the physical motor you intend to test. This workspace identifies it by protocol and node ID.",
+        zh: "打开 CAN 接口，选择与电机一致的 Classic CAN 或 CAN FD 速率，再填写主机节点号（默认 0x0A）。从总线监听列表选择待测电机，或输入其 1–127 范围内的节点号。应用按通讯协议和节点号连接电机，无需厂商号。",
+      },
+    },
+    {
+      title: { en: "Set up the pendulum and run a test", zh: "设置摆锤并测试" },
+      body: {
+        en: "Enter the load mass and distance from the shaft to its center of mass. Let the pendulum hang still and capture the downward reference for gravity-based tests. Select a preset, then start. Inspect the recorded curves, compare runs and export CSV, JSON or a report. Stop disables the motor.",
+        zh: "填写负重质量和轴心至负重重心的距离。涉及重力的测试先让摆锤竖直下垂，静止后记录参考角。选择测试项目并启动，可查看曲线、比较历史记录，并导出 CSV、JSON 或报告。点击停止会使电机失能。",
+      },
+    },
+  ],
   standardMit: [
     {
       title: { en: "1 · Connect a standard MIT motor", zh: "1 · 连接标准 MIT 电机" },

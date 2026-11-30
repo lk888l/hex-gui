@@ -9,6 +9,18 @@ function storage() {
 const native = { id: "native", data: {} };
 const mit = { id: "mit", data: { protocol: "StandardMit" as const } };
 
+test("HexMeow bench history keeps independent records for a reused CAN node ID", () => {
+  const store = storage();
+  const meow = { id: "meow", data: { protocol: "HexMeow" as const } };
+  store.setItem(LEGACY_HISTORY_KEY, JSON.stringify([native, mit]));
+  writeWorkspaceHistory("HexMeow", [meow, mit, native], store);
+  assert.deepEqual(readWorkspaceHistory("HexMeow", store), [meow]);
+  assert.deepEqual(readWorkspaceHistory("StandardMit", store), [mit]);
+  assert.deepEqual(readWorkspaceHistory("Native", store), [native]);
+  writeWorkspaceHistory("Native", [], store);
+  assert.deepEqual(readWorkspaceHistory("HexMeow", store), [meow]);
+});
+
 test("opening native history migrates existing MIT records before native can overwrite them", () => {
   const store = storage();
   store.setItem(LEGACY_HISTORY_KEY, JSON.stringify([native, mit]));

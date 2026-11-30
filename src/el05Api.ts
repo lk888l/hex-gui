@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type El05Mode = "Mit" | "PositionPp" | "Velocity" | "Current" | "PositionCsp";
-export type El05Protocol = "Native" | "StandardMit" | "Rs05CanFd";
+export type El05Protocol = "Native" | "StandardMit" | "Rs05CanFd" | "HexMeow";
 export type El05Target =
   | { kind: "Mit"; position_rad: number; velocity_rad_s: number; torque_nm: number; kp: number; kd: number }
   | { kind: "PositionPp"; position_rad: number; velocity_rad_s: number; acceleration_rad_s2: number; deceleration_rad_s2?: number; current_limit_a: number }
@@ -31,6 +31,7 @@ export interface El05Version {
 }
 
 export interface El05State {
+  torque_limit_nm?: number | null;
   protocol: El05Protocol;
   manual_extensions?: boolean;
   reply_id: number | null;
@@ -114,7 +115,7 @@ export interface El05GravityCompensationStatus {
   reason: string | null;
 }
 
-export type El05ExperimentKind = "Record" | "VelocitySteps" | "TorqueRamp" | "StaticTorque" | "TorqueAccuracy" | "PositionSteps" | "SineSweep" | "Impedance" | "Backdrive" | "ThermalHold" | "SlowTriangle" | "StaticFriction";
+export type El05ExperimentKind = "Record" | "VelocitySteps" | "TorqueRamp" | "StaticTorque" | "TorqueAccuracy" | "SinglePointHold" | "PositionSteps" | "SineSweep" | "Impedance" | "Backdrive" | "ThermalHold" | "SlowTriangle" | "StaticFriction";
 export interface El05TorqueAccuracyConfig {
   reference_id: string;
   start_nm: number;
@@ -158,6 +159,7 @@ export interface El05ExperimentConfig {
   kd: number;
   max_temperature_c: number;
   pendulum?: El05PendulumConfig | null;
+  reference_id?: string;
   kp?: number;
   center_angle_rad?: number;
   position_amplitude_rad?: number;
@@ -226,9 +228,10 @@ export interface El05TelemetrySample {
   target_age_ms: number | null;
 }
 export interface El05ExperimentData {
+  torque_limit_nm?: number | null;
   /** Absent in historical recordings, which used the native protocol. */
   protocol?: El05Protocol;
-  feedback_velocity_bits?: 12 | 16;
+  feedback_velocity_bits?: 12 | 16 | null;
   /** Multiplier applied to packed CAN feedback velocity; current recordings use +1. */
   feedback_velocity_sign?: -1 | 1;
   status: El05ExperimentStatus;
@@ -248,28 +251,40 @@ export interface El05ParameterValue {
 
 // Common UI components receive an API explicitly; each app keeps its own IPC
 // namespace, connection, operator heartbeat and shutdown path.
-function motorApi(prefix: "el05" | "mit") {
+function benchApi(prefix: "el05" | "mit" | "meow_test") {
   return {
-    connect: (iface: string, hostId: number, manualExtensions = false, protocol?: "StandardMit" | "Rs05CanFd") =>
-      invoke<El05State>(`${prefix}_connect`, { iface, hostId, manualExtensions, protocol }),
     disconnect: () => invoke<void>(`${prefix}_disconnect`),
     getState: () => invoke<El05State | null>(`${prefix}_get_state`),
     scan: () => invoke<El05Device[]>(`${prefix}_scan`),
     selectMotor: (motorId: number) => invoke<El05State>(`${prefix}_select_motor`, { motorId }),
-    setMode: (mode: El05Mode) => invoke<El05State>(`${prefix}_set_mode`, { mode }),
     enable: () => invoke<void>(`${prefix}_enable`),
     stop: () => invoke<void>(`${prefix}_stop`),
-    clearFault: () => invoke<void>(`${prefix}_clear_fault`),
-    setZero: () => invoke<void>(`${prefix}_set_zero`),
-    changeId: (newId: number) => invoke<El05Identity>(`${prefix}_change_id`, { newId }),
     sendTarget: (target: El05Target, repeat: boolean) => invoke<void>(`${prefix}_send_target`, { target, repeat }),
-    readParameter: (index: number) => invoke<El05ParameterValue>(`${prefix}_read_parameter`, { index }),
-    writeParameter: (index: number, value: number) => invoke<void>(`${prefix}_write_parameter`, { index, value }),
     startExperiment: (config: El05ExperimentConfig) => invoke<void>(`${prefix}_start_experiment`, { config }),
     experimentData: (afterSequence?: number) => invoke<El05ExperimentData>(`${prefix}_experiment_data`, { afterSequence }),
     captureGravityReference: () => invoke<El05GravityReference>(`${prefix}_capture_gravity_reference`),
     startGravityCompensation: (config: GravityStartConfig) => invoke<void>(`${prefix}_start_gravity_compensation`, { config }),
     stopGravityCompensation: () => invoke<void>(`${prefix}_stop_gravity_compensation`),
+  };
+}
+export type MotorBenchApi = ReturnType<typeof benchApi>;
+export const meowTestApi = {
+  ...benchApi("meow_test"),
+  clearFault: () => invoke<void>("meow_test_clear_fault"),
+  connect: (iface: string, hostId: number, dataBitrate: number) =>
+    invoke<El05State>("meow_test_connect", { iface, hostId, dataBitrate }),
+};
+function motorApi(prefix: "el05" | "mit") {
+  return {
+    ...benchApi(prefix),
+    connect: (iface: string, hostId: number, manualExtensions = false, protocol?: "StandardMit" | "Rs05CanFd") =>
+      invoke<El05State>(`${prefix}_connect`, { iface, hostId, manualExtensions, protocol }),
+    setMode: (mode: El05Mode) => invoke<El05State>(`${prefix}_set_mode`, { mode }),
+    clearFault: () => invoke<void>(`${prefix}_clear_fault`),
+    setZero: () => invoke<void>(`${prefix}_set_zero`),
+    changeId: (newId: number) => invoke<El05Identity>(`${prefix}_change_id`, { newId }),
+    readParameter: (index: number) => invoke<El05ParameterValue>(`${prefix}_read_parameter`, { index }),
+    writeParameter: (index: number, value: number) => invoke<void>(`${prefix}_write_parameter`, { index, value }),
   };
 }
 export const el05Api = {

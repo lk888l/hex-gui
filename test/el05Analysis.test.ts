@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { analyzeExperiment, deriveExperimentSamples, experimentCsv, experimentJson, experimentTorqueLimitNm, pendulumModel, staticHoldingTorquePeakNm } from "../src/el05Experiment.ts";
+import { analyzeExperiment, deriveExperimentSamples, experimentCsv, experimentJson, experimentTorqueLimitNm, pendulumModel, staticHoldingTorquePeakNm, validateSinglePointRecording } from "../src/el05Experiment.ts";
 import { normalizeExperimentFeedbackVelocity } from "../src/el05Velocity.ts";
 import type { El05ExperimentConfig, El05ExperimentData, El05TelemetrySample } from "../src/el05Api.ts";
 
@@ -26,6 +26,49 @@ function near(actual: number | null, expected: number, tolerance: number, descri
   assert.notEqual(actual, null, description);
   assert.ok(Math.abs(actual! - expected) <= tolerance, `${description}: ${actual} expected ${expected} ± ${tolerance}`);
 }
+
+test("single-point torque uses settled feedback and measured signed angle from the captured zero", () => {
+  for (const side of [-1, 0, 1]) {
+    const cfg = config("SinglePointHold", 2);
+    cfg.reference_id = "captured";
+    cfg.gravity_compensation = false;
+    cfg.center_angle_rad = side * Math.PI / 6;
+    const zero = 1.2;
+    cfg.pendulum!.downward_zero_rad = zero;
+    // A P-controlled arm can settle with a position error under load.
+    const actualAngle = cfg.center_angle_rad - side * 0.11;
+    const theory = model.gravityNm * Math.sin(actualAngle), feedback = theory + 0.08;
+    const rows = Array.from({ length: 201 }, (_, i) => {
+      const moving = i < 120;
+      const p = sample(i / 100, i + 1, zero + actualAngle, moving ? 0.5 : 0, moving ? -4 : feedback);
+      p.target = { kind: "Mit", position_rad: zero + cfg.center_angle_rad!, velocity_rad_s: 0, torque_nm: 0, kp: 12, kd: 0.5 };
+      return p;
+    });
+    const run = data(cfg, rows);
+    run.protocol = "HexMeow";
+    validateSinglePointRecording(run);
+    const result = analyzeExperiment(run).single_point!;
+    assert.ok(result.settled_samples > 5);
+    near(result.measured_angle_rad, actualAngle, 1e-12);
+    near(result.theory_nm, theory, 1e-12);
+    near(result.feedback_nm, feedback, 1e-12);
+    near(result.error_nm, 0.08, 1e-12);
+    const [headers, ...exportedRows] = experimentCsv(run).trim().split("\r\n").map(line => line.split(","));
+    near(Number(exportedRows.at(-1)![headers.indexOf("single_point_feedback_error_nm")]), 0.08, 1e-12);
+    assert.deepEqual(JSON.parse(experimentJson(run)).analysis.single_point, result);
+    for (const point of rows) point.target_age_ms = 500;
+    assert.equal(analyzeExperiment(run).single_point?.error_nm, null);
+    for (const point of rows) { point.target_age_ms = 0; point.velocity_rad_s = 0.2; }
+    assert.equal(analyzeExperiment(run).single_point?.settled_samples, 0);
+    for (const point of rows) { point.velocity_rad_s = 0; point.fault_bits = 1; }
+    assert.equal(analyzeExperiment(run).single_point?.error_nm, null);
+    run.protocol = "StandardMit";
+    assert.throws(() => validateSinglePointRecording(run));
+    run.protocol = "HexMeow";
+    cfg.reference_id = "";
+    assert.throws(() => validateSinglePointRecording(run));
+  }
+});
 
 test("derived samples preserve protocol coordinates, suppress cached Iq and include additional inertia", () => {
   const samples = Array.from({ length: 101 }, (_, i) => {

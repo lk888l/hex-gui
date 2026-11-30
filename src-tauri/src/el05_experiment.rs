@@ -44,6 +44,7 @@ pub enum ExperimentKind {
     StaticFriction,
     StaticTorque,
     TorqueAccuracy,
+    SinglePointHold,
     PositionSteps,
     SineSweep,
     Impedance,
@@ -108,6 +109,9 @@ pub struct ExperimentConfig {
     pub max_temperature_c: f64,
     #[serde(default)]
     pub pendulum: Option<PendulumConfig>,
+    /// Current session's captured downward reference for a single-point hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_id: Option<String>,
     #[serde(default = "default_kp")]
     pub kp: f64,
     /// Offset from the measured downward reference, or from the run's start.
@@ -186,6 +190,7 @@ impl Default for ExperimentConfig {
             kd: 0.5,
             max_temperature_c: 80.0,
             pendulum: None,
+            reference_id: None,
             kp: default_kp(),
             center_angle_rad: 0.0,
             position_amplitude_rad: default_position_amplitude(),
@@ -339,6 +344,25 @@ impl ExperimentConfig {
                 .ok_or_else(|| anyhow::anyhow!("torque accuracy configuration is required"))?
                 .validate(self)?;
         }
+        if self.kind == ExperimentKind::SinglePointHold {
+            if self.reference_id.as_deref().is_none_or(str::is_empty)
+                || !self
+                    .pendulum
+                    .as_ref()
+                    .is_some_and(|p| p.zero_measured && (p.mass_kg > 0.0 || p.arm_mass_kg > 0.0))
+            {
+                bail!("single-point testing requires the captured downward reference and pendulum load");
+            }
+            if self.kp <= 0.0 || self.gravity_compensation {
+                bail!("single-point MIT position control requires positive Kp and zero torque feedforward");
+            }
+            check_range(
+                self.center_angle_rad,
+                -std::f64::consts::PI,
+                std::f64::consts::PI,
+                "single-point angle from down (rad)",
+            )?;
+        }
         Ok(())
     }
 
@@ -359,6 +383,11 @@ impl ExperimentConfig {
         wrapped_position: f64,
         unwrapped_position: f64,
     ) -> Option<El05Target> {
+        // The Hex-Meow bench preflights the fixed setpoint in its attachment
+        // coordinates. A change in measured angle must not change this command.
+        if self.kind == ExperimentKind::SinglePointHold {
+            return self.waveform(elapsed_s);
+        }
         let El05Target::Mit {
             position_rad,
             velocity_rad_s,
@@ -491,7 +520,7 @@ impl ExperimentConfig {
                 *position_rad = 0.0;
                 *kp = 0.0;
             }
-            ExperimentKind::ThermalHold => {}
+            ExperimentKind::ThermalHold | ExperimentKind::SinglePointHold => {}
             ExperimentKind::SlowTriangle => {
                 let (offset, direction) = if phase < 0.25 {
                     (4.0 * phase, 1.0)
@@ -837,7 +866,10 @@ pub struct ExperimentStatus {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExperimentData {
     pub protocol: super::El05Protocol,
-    pub feedback_velocity_bits: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback_velocity_bits: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torque_limit_nm: Option<f64>,
     /// Multiplier already applied to packed feedback velocity. CAN payloads
     /// remain unchanged, allowing old exports to be normalized on import.
     pub feedback_velocity_sign: i8,
@@ -853,6 +885,7 @@ pub struct ExperimentData {
 #[derive(Default)]
 pub struct Experiment {
     pub status: ExperimentStatus,
+    pub torque_limit_nm: Option<f64>,
     pub samples: Vec<TelemetrySample>,
     pub motor_id: Option<u8>,
     pub uid: Option<String>,

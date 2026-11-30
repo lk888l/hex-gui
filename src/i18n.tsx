@@ -423,8 +423,8 @@ const STRINGS = {
   },
   catDamiao: { en: "Other motors", zh: "其他电机" },
   catDamiaoHint: {
-    en: "Expand to choose a vendor-specific motor workspace",
-    zh: "展开后选择厂商专用电机工作区",
+    en: "Expand to choose a motor protocol or test bench",
+    zh: "展开后选择电机协议或测试台",
   },
   tagDamiaoProtocol: { en: "DAMIAO CAN 1 Mbps", zh: "达妙 CAN 1 Mbps" },
   toolEl05: { en: "RobStride EL05 Motor Control", zh: "RobStride EL05 电机控制" },
@@ -434,6 +434,11 @@ const STRINGS = {
   },
   tagEl05Protocol: { en: "RobStride 29-bit · 1 Mbps", zh: "RobStride 29 位 · 1 Mbps" },
   toolStandardMit: { en: "Standard MIT Motor Control", zh: "标准 MIT 电机控制" },
+  toolHexMeowTest: { en: "Hex-Meow Motor Test", zh: "Hex-Meow 电机测试" },
+  toolHexMeowTestDesc: {
+    en: "Pendulum performance, torque accuracy and gravity compensation for Hex-Meow firmware. Select the motor by CANopen node ID.",
+    zh: "按 CANopen 节点号连接 Hex-Meow 协议电机，测试摆锤性能、力矩准确度与重力补偿。",
+  },
   toolArmAxis3: { en: "Arm Axis 3 · Zero Gravity", zh: "机械臂第 3 轴 · 零重力测试" },
   toolArmAxis3Desc: { en: "URDF gravity compensation for axis 3 and a suspended weight, with pose reference and live feedback.", zh: "基于总装 URDF 的 J3 悬吊砝码重力补偿，支持姿态参考和实时反馈。" },
   tagAxis3Protocol: { en: "Standard MIT / RS05 CAN FD", zh: "标准 MIT / RS05 CAN FD" },

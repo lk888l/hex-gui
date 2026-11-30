@@ -95,6 +95,7 @@ pub async fn el05_connect(
         host_id,
         El05Protocol::Native,
         false,
+        None,
     )
     .await
 }
@@ -106,6 +107,7 @@ pub(crate) fn workspace_slot(
     match protocol {
         El05Protocol::Native => &state.el05,
         El05Protocol::StandardMit | El05Protocol::Rs05CanFd => &state.standard_mit,
+        El05Protocol::HexMeow => &state.meow_test,
     }
 }
 
@@ -116,6 +118,7 @@ pub(crate) async fn connect_workspace(
     host_id: u8,
     protocol: El05Protocol,
     manual_extensions: bool,
+    data_bitrate: Option<u32>,
 ) -> CmdResult<El05State> {
     let _lifecycle = state.extension_op.lock().await;
     if state.shutdown_requested.load(Ordering::Acquire) {
@@ -125,30 +128,39 @@ pub(crate) async fn connect_workspace(
     if guard.is_some() {
         return Err("Motor workspace is already connected".into());
     }
-    // Mark before opening: native close must wait for this lifecycle lock.
-    state
-        .extension_runtime_active
-        .store(true, Ordering::Release);
     let permit = can_gate.try_acquire(match protocol {
         El05Protocol::Native => CanOwner::El05,
         El05Protocol::StandardMit => CanOwner::StandardMit,
         El05Protocol::Rs05CanFd => CanOwner::Axis3Rs05,
+        El05Protocol::HexMeow => CanOwner::MeowTest,
     })?;
-    let bus = match protocol {
-        El05Protocol::Rs05CanFd => {
-            crate::backend::open_bus(&iface, crate::el05::RS05_DATA_BITRATE, false, permit)
+    // Mark before opening: native close must wait for this lifecycle lock.
+    let was_active = state.extension_runtime_active.swap(true, Ordering::AcqRel);
+    let app = async {
+        let bus = match data_bitrate {
+            Some(bitrate) => crate::backend::open_bus(&iface, bitrate, false, permit)
                 .await
-                .map_err(error)?
-                .0
-        }
-        _ => crate::backend::open_classic_1m_bus(&iface, permit)
-            .await
-            .map_err(error)?,
-    };
-    let bus = crate::backend::protect_feature_bus(bus);
-    let app = El05Session::start_with_options(bus, host_id, protocol, manual_extensions)
+                .map(|(bus, _)| bus),
+            None => crate::backend::open_classic_1m_bus(&iface, permit).await,
+        }?;
+        El05Session::start_with_options(
+            crate::backend::protect_feature_bus(bus),
+            host_id,
+            protocol,
+            manual_extensions,
+        )
         .await
-        .map_err(error)?;
+    }
+    .await;
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            state
+                .extension_runtime_active
+                .store(was_active, Ordering::Release);
+            return Err(error(e));
+        }
+    };
     if state.shutdown_requested.load(Ordering::Acquire) {
         let result = app.shutdown().await;
         if result.is_err() {
@@ -166,12 +178,16 @@ pub(crate) async fn connect_workspace(
 pub(crate) async fn stop_session(state: &AppState, force: bool) -> CmdResult<()> {
     let native = stop_workspace(state, El05Protocol::Native, force).await;
     let mit = stop_workspace(state, El05Protocol::StandardMit, force).await;
+    let meow = stop_workspace(state, El05Protocol::HexMeow, force).await;
     let mut errors = Vec::new();
     if let Err(error) = native {
         errors.push(format!("EL05: {error}"));
     }
     if let Err(error) = mit {
         errors.push(format!("Standard MIT: {error}"));
+    }
+    if let Err(error) = meow {
+        errors.push(format!("Hex-Meow Motor Test: {error}"));
     }
     if errors.is_empty() {
         Ok(())
@@ -217,7 +233,8 @@ pub(crate) async fn disconnect_workspace(
         state.extension_runtime_active.store(
             state.unitree_servo.lock().await.is_some()
                 || state.el05.lock().await.is_some()
-                || state.standard_mit.lock().await.is_some(),
+                || state.standard_mit.lock().await.is_some()
+                || state.meow_test.lock().await.is_some(),
             Ordering::Release,
         );
     }

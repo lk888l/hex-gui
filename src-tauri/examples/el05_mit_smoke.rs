@@ -162,7 +162,7 @@ fn config(kind: ExperimentKind) -> ExperimentConfig {
 
 fn check_recording(data: &ExperimentData, kind: ExperimentKind, motor_id: u8) -> Result<Value> {
     ensure!(
-        data.protocol == El05Protocol::StandardMit && data.feedback_velocity_bits == 12,
+        data.protocol == El05Protocol::StandardMit && data.feedback_velocity_bits == Some(12),
         "recording protocol metadata is incorrect"
     );
     ensure!(

@@ -60,10 +60,10 @@ export function validateTorqueAccuracyRecording(data: El05ExperimentData): void 
   if (data.status.config?.kind !== "TorqueAccuracy") return;
   const c = data.status.config, a = c.torque_accuracy, p = c.pendulum, s = data.status.torque_accuracy;
   const invalid = () => { throw new Error("Invalid torque accuracy configuration or hold timeline / 力矩准确度配置或保持段时序无效"); };
-  if (data.protocol !== "StandardMit" || !a || !p?.zero_measured || !s) return invalid();
+  if ((data.protocol !== "StandardMit" && data.protocol !== "HexMeow") || !a || !p?.zero_measured || !s) return invalid();
   if (typeof a.reference_id !== "string" || !a.reference_id
     || ![a.start_nm, a.end_nm, a.step_nm, a.hold_s, a.move_speed_rad_s, p.mass_kg, p.arm_mass_kg, p.length_m, p.downward_zero_rad].every(Number.isFinite)
-    || a.start_nm < 0.1 || a.end_nm <= a.start_nm || a.end_nm > 5.9
+    || a.start_nm < 0.1 || a.end_nm <= a.start_nm || a.end_nm > Math.min(5.9, data.torque_limit_nm ?? 6)
     || a.end_nm > 9.80665 * p.length_m * (p.mass_kg + p.arm_mass_kg / 2) + 1e-9
     || a.step_nm < 0.01 || a.step_nm > 0.5 || a.hold_s < 0.3 || a.hold_s > 30
     || a.move_speed_rad_s < 0.05 || a.move_speed_rad_s > 0.5 || ![1, -1].includes(a.direction)
@@ -106,6 +106,7 @@ export function analyzeTorqueAccuracy(data: El05ExperimentData, derived: El05Der
       return true;
     });
   let cursor = 0;
+  const torqueLimit = data.torque_limit_nm ?? 6;
   result.points = data.status.torque_accuracy.holds.map(hold => {
     const start = hold.started_s + a.hold_s * 0.4;
     const end = Math.min(hold.ended_s ?? Infinity, hold.started_s + a.hold_s);
@@ -117,12 +118,12 @@ export function analyzeTorqueAccuracy(data: El05ExperimentData, derived: El05Der
       && s.target?.kind === "Mit" && s.target.kp > 0 && Number.isFinite(s.target.torque_nm)
       // The measured total holding torque includes the feedforward component.
       // Old recordings without gravity compensation still require zero Tff.
-      && (config.gravity_compensation ? Math.abs(s.target.torque_nm) <= 6 : Math.abs(s.target.torque_nm) < 0.005)
+      && (config.gravity_compensation ? Math.abs(s.target.torque_nm) <= torqueLimit : Math.abs(s.target.torque_nm) < 0.005)
       && Math.abs(s.target.velocity_rad_s) < 0.001
       && d.target_position_rad != null && Math.abs(d.target_position_rad - p.downward_zero_rad - hold.target_angle_rad) < 0.002
       && d.gravity_torque_nm != null && Number.isFinite(d.gravity_torque_nm)
       && Number.isFinite(s.torque_nm) && Number.isFinite(s.temperature_c)
-      && Math.abs(s.velocity_rad_s) <= Math.max(0.03, feedbackVelocityResolution(data) * 1.5)
+      && Math.abs(s.velocity_rad_s) <= Math.max(0.03, (feedbackVelocityResolution(data) ?? 0) * 1.5)
       && s.position_velocity_rad_s != null && Math.abs(s.position_velocity_rad_s) <= 0.03
       && d.acceleration_rad_s2 != null && Math.abs(d.acceleration_rad_s2) <= 0.2);
     const theory = mean(stable.map(v => v.d.gravity_torque_nm!));
@@ -137,7 +138,7 @@ export function analyzeTorqueAccuracy(data: El05ExperimentData, derived: El05Der
       || gaps.some(gap => gap > Math.min(0.1, a.hold_s * 0.2))) reason = "稳定样本不足或采样间断，请延长停留";
     else if (Math.max(...angles) - Math.min(...angles) > 0.004) reason = "位置仍在漂移";
     else if (feedbackStd! > 0.08) reason = "反馈力矩波动过大";
-    else if (stable.some(v => Math.abs(v.sample.torque_nm) >= 5.985)) reason = "反馈力矩接近协议饱和";
+    else if (stable.some(v => Math.abs(v.sample.torque_nm) >= torqueLimit * 0.9975)) reason = data.protocol === "HexMeow" ? "反馈力矩接近测试上限" : "反馈力矩接近协议饱和";
     else if (theory == null || feedback == null || theory * a.direction < 0.1 || feedback * theory <= 0) reason = "重力矩或反馈方向无效";
     const error = theory != null && feedback != null ? feedback - theory : null;
     return { ...hold, sample_count: stable.length, accepted: reason == null, reason,

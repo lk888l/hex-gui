@@ -28,7 +28,7 @@ export function staticHoldingTorquePeakNm(config: El05ExperimentConfig | null | 
 
 /** A captured 0x700B limit may be smaller than the native feedback/command range. */
 export function experimentTorqueLimitNm(data: El05ExperimentData): number {
-  const limit = data.parameters.find(parameter => parameter.index === 0x700b)?.value;
+  const limit = data.protocol === "HexMeow" ? data.torque_limit_nm : data.parameters.find(parameter => parameter.index === 0x700b)?.value;
   return typeof limit === "number" && Number.isFinite(limit) && limit >= 0
     ? Math.min(limit, EL05_TORQUE_LIMIT_NM) : EL05_TORQUE_LIMIT_NM;
 }
@@ -40,6 +40,8 @@ export interface El05DerivedSample {
   velocity_rad_s: number | null;
   acceleration_rad_s2: number | null;
   gravity_torque_nm: number | null;
+  /** Instantaneous drive feedback minus gravity torque at the measured angle. */
+  single_point_error_nm?: number | null;
   target_holding_torque_nm: number | null;
   inertial_torque_nm: number | null;
   friction_torque_nm: number | null;
@@ -97,6 +99,14 @@ export interface El05StaticPlatform {
   approach: "positive" | "negative" | null;
   sample_count: number;
   fresh_current_samples: number;
+}
+export interface SinglePointHoldSummary {
+  target_angle_rad: number;
+  settled_samples: number;
+  measured_angle_rad: number | null;
+  theory_nm: number | null;
+  feedback_nm: number | null;
+  error_nm: number | null;
 }
 export interface El05StaticFrictionPassAnalysis {
   direction: 1 | -1;
@@ -167,6 +177,7 @@ export interface El05ExperimentAnalysis {
   };
   static_friction?: El05StaticFrictionAnalysis;
   torque_accuracy?: TorqueAccuracyAnalysis;
+  single_point?: SinglePointHoldSummary;
   friction: {
     coulomb_nm: number | null;
     viscous_nm_s_rad: number | null;
@@ -322,13 +333,17 @@ export function deriveExperimentSamples(data: El05ExperimentData): El05DerivedSa
     // across any number of revolutions; using a 2π wrap here would be incorrect.
     const targetPosition = target && target.kp > 0 && finite(s.position_rad) && finite(s.unwrapped_position_rad)
       ? s.unwrapped_position_rad + target.position_rad - s.position_rad : null;
+    const gravityTorque = angle !== null && geometry ? geometry.gravityNm * Math.sin(angle) : null;
     return {
       t_s: s.t_s,
       relative_position_rad: finite(s.unwrapped_position_rad) ? s.unwrapped_position_rad - origin : null,
       angle_rad: angle,
       velocity_rad_s: velocity,
       acceleration_rad_s2: null,
-      gravity_torque_nm: angle !== null && geometry ? geometry.gravityNm * Math.sin(angle) : null,
+      gravity_torque_nm: gravityTorque,
+      ...(config?.kind === "SinglePointHold" ? {
+        single_point_error_nm: gravityTorque !== null && controlFeedbackEligible(s, data) ? s.torque_nm - gravityTorque : null,
+      } : {}),
       target_holding_torque_nm: targetPosition !== null && geometry && pendulum?.zero_measured
         ? geometry.gravityNm * Math.sin(targetPosition - pendulum.downward_zero_rad) : null,
       inertial_torque_nm: null,
@@ -377,6 +392,51 @@ export function deriveExperimentSamples(data: El05ExperimentData): El05DerivedSa
 }
 
 type Point = { s: El05TelemetrySample; d: El05DerivedSample };
+
+export function validateSinglePointRecording(data: El05ExperimentData): void {
+  const c = data.status.config;
+  if (c?.kind !== "SinglePointHold") return;
+  const p = c.pendulum;
+  if (data.protocol !== "HexMeow" || typeof c.reference_id !== "string" || !c.reference_id.trim()
+    || !finite(c.center_angle_rad) || Math.abs(c.center_angle_rad) > Math.PI
+    || !finite(c.duration_s) || c.duration_s < 2 || c.duration_s > 3600
+    || !finite(c.kp) || c.kp <= 0 || c.kp > 500 || !finite(c.kd) || c.kd < 0 || c.kd > 5
+    || c.gravity_compensation !== false || !p?.zero_measured || !finite(p.downward_zero_rad)
+    || !finite(p.length_m) || p.length_m < 0.001 || p.length_m > 2 || !finite(p.mass_kg) || !finite(p.arm_mass_kg)
+    || p.mass_kg < 0 || p.mass_kg > 20 || p.arm_mass_kg < 0 || p.arm_mass_kg > 20 || p.mass_kg + p.arm_mass_kg <= 0) {
+    throw new Error("Invalid single-point pendulum configuration / 单点摆锤测试配置无效");
+  }
+}
+
+/** Use the last sustained stationary window with feedback for the requested fixed target. */
+function singlePointSummary(points: Point[], data: El05ExperimentData): SinglePointHoldSummary | undefined {
+  const c = data.status.config;
+  if (data.protocol !== "HexMeow" || c?.kind !== "SinglePointHold" || !finite(c.center_angle_rad)) return undefined;
+  const zero = c.pendulum?.downward_zero_rad;
+  const first = points[0]?.s.t_s ?? 0, last = points[points.length - 1]?.s.t_s ?? first;
+  const tail = first + Math.max(0.2, (last - first) * 0.6);
+  let window: Point[] = [], settled: Point[] = [];
+  for (const point of points) {
+    const { s, d } = point;
+    if (s.t_s < tail) continue;
+    if (!controlFeedbackEligible(s, data) || s.target?.kind !== "Mit" || s.target.kp <= 0
+      || s.target.velocity_rad_s !== 0 || s.target.torque_nm !== 0 || !finite(d.target_position_rad)
+      || !finite(zero) || Math.abs(d.target_position_rad - zero - c.center_angle_rad) > 0.002
+      || !finite(d.angle_rad) || !finite(d.gravity_torque_nm) || Math.abs(s.velocity_rad_s) > 0.03
+      || !finite(d.acceleration_rad_s2) || Math.abs(d.acceleration_rad_s2) > 0.2) {
+      window = [];
+      continue;
+    }
+    if (window.length && s.t_s - window[window.length - 1].s.t_s > 0.1) window = [];
+    window.push(point);
+    if (window.length >= 3 && s.t_s - window[0].s.t_s >= 0.1) settled = window;
+  }
+  const theory = mean(settled.map(p => p.d.gravity_torque_nm!));
+  const feedback = mean(settled.map(p => p.s.torque_nm));
+  return { target_angle_rad: c.center_angle_rad, settled_samples: settled.length,
+    measured_angle_rad: mean(settled.map(p => p.d.angle_rad!)), theory_nm: theory, feedback_nm: feedback,
+    error_nm: theory !== null && feedback !== null ? feedback - theory : null };
+}
 type Segment = { start: number; end: number; target: number; previous: number | null; points: Point[] };
 
 function targetSegments(points: Point[], mode: "position" | "velocity"): Segment[] {
@@ -860,7 +920,7 @@ export function analyzeExperiment(data: El05ExperimentData): El05ExperimentAnaly
   const standardMit = data.protocol === "StandardMit";
   const inactiveCount = standardMit ? null : points.filter(p => p.s.status_code !== 2).length;
   if (kind !== "Record" && inactiveCount) qualityNotes.push(`驱动非运行状态 ${inactiveCount} 帧（${(inactiveCount / Math.max(1, points.length) * 100).toFixed(1)}%）；这些帧不参与控制性能分析。`);
-  if (standardMit) qualityNotes.push(`标准 MIT 状态位不用于判断运行；性能分析使用无故障且具有新鲜 MIT 指令的反馈。速度量化步长为 ${feedbackVelocityResolution(data).toFixed(5)} rad/s（${feedbackVelocityBits(data)} 位）。`);
+  if (standardMit) qualityNotes.push(`标准 MIT 状态位不用于判断运行；性能分析使用无故障且具有新鲜 MIT 指令的反馈。速度量化步长为 ${feedbackVelocityResolution(data)?.toFixed(5)} rad/s（${feedbackVelocityBits(data)} 位）。`);
   const quality = { sample_rate_hz: interval !== null && interval > 0 ? 1 / interval : null, command_rate_hz: commandHz, median_interval_s: interval,
     max_gap_s: maxGap, duplicate_samples: data.samples.length - indices.length, dropped_frames: data.status.dropped_frames,
     fresh_current_samples: freshCount, inactive_drive_samples: inactiveCount,
@@ -878,10 +938,11 @@ export function analyzeExperiment(data: El05ExperimentData): El05ExperimentAnaly
     intercept_nm: null, r_squared: null, forward_reverse_torque_difference_nm: null, reason: null };
   const staticHoldingPeak = staticHoldingTorquePeakNm(config), torqueLimit = experimentTorqueLimitNm(data);
   const staticTorqueRangeNotes = staticHoldingPeak !== null && staticHoldingPeak > torqueLimit
-    ? [`目标角最大理论保持力矩 ${staticHoldingPeak.toFixed(3)} Nm 超过本组驱动限值 ${torqueLimit.toFixed(3)} Nm（EL05 峰值 / 协议量程上限 6 Nm）；部分目标角无法仅靠该力矩保持。理论与反馈均为 Nm，理论需求按实际负载保留。`]
+    ? [`目标角最大理论保持力矩 ${staticHoldingPeak.toFixed(3)} Nm 超过本组驱动限值 ${torqueLimit.toFixed(3)} Nm；部分目标角无法仅靠该力矩保持。理论与反馈均为 Nm，理论需求按实际负载保留。`]
     : [];
   const staticFriction = staticFrictionAnalysis(data, config);
   const torqueAccuracy = analyzeTorqueAccuracy(data, derived);
+  const singlePoint = singlePointSummary(points, data);
   const friction = fitFriction(performancePoints, Boolean(config?.pendulum?.zero_measured));
   const freeDecay = kind === "Record" || kind === "Backdrive" ? decayAnalysis(performancePoints, config)
     : { period_s: null, frequency_hz: null, log_decrement: null, damping_ratio: null, equivalent_viscous_nm_s_rad: null,
@@ -889,7 +950,7 @@ export function analyzeExperiment(data: El05ExperimentData): El05ExperimentAnaly
   const frequencyResponse = frequencyAnalysis(performancePoints, config, commandHz), impedance = impedanceAnalysis(performancePoints, config);
   const thermal = thermalAnalysis(performancePoints), motion = motionAnalysis(performancePoints, config);
   const limitations = [
-    "转矩为驱动器反馈估计值，未经外部转矩传感器验证。Iq 回归给出输出端有效 Nm/A，不直接等同手册的 0.94 Nm/Arms。",
+    data.protocol === "HexMeow" ? "转矩由驱动器上报的峰值转矩和千分比换算，未应用出厂转矩标定系数。速度由轴位置差分计算。电流指标不可用。" : "转矩为驱动器反馈估计值，未经外部转矩传感器验证。Iq 回归给出输出端有效 Nm/A，不直接等同手册的 0.94 Nm/Arms。",
     "摩擦、阻尼和惯量反映电机与摆臂、轴承及负载组成的整体；负载模型不包含未知电机/减速器反射惯量，应填入附加惯量。",
     `时间为主机单调 CAN 接收时间，非驱动器采样时钟；动态参数受通讯、量化和实际命令更新率影响。${commandHz == null ? "本组缺少可核对的指令时序。" : `本组实测命令更新率约 ${commandHz.toFixed(1)} Hz。`}`,
   ];
@@ -903,6 +964,16 @@ export function analyzeExperiment(data: El05ExperimentData): El05ExperimentAnaly
     metric("fresh_current_samples", "独立新鲜 Iq 样本", "Independent fresh Iq samples", freshCount, ""),
     metric("dropped_frames", "接收丢帧", "Dropped receive frames", data.status.dropped_frames, ""),
   ], notes: qualityNotes }];
+  if (singlePoint) sections.unshift({ id: "single_point", title: "单点保持力矩对比", title_en: "Single-point holding torque", metrics: [
+    metric("target_angle", "相对下垂目标角", "Target angle from down", singlePoint.target_angle_rad, "rad"),
+    metric("measured_angle", "稳态实测角", "Mean settled angle from down", singlePoint.measured_angle_rad, "rad"),
+    metric("theory", "实测角理论保持力矩", "Mean gravity torque at measured angle", singlePoint.theory_nm, "Nm"),
+    metric("feedback", "电机反馈平均力矩", "Mean drive feedback torque", singlePoint.feedback_nm, "Nm"),
+    metric("error", "力矩差（反馈 − 理论）", "Torque difference (feedback − theory)", singlePoint.error_nm, "Nm"),
+    metric("settled_samples", "稳态样本数", "Settled samples", singlePoint.settled_samples, ""),
+  ], notes: [singlePoint.settled_samples
+    ? "取采集后 40% 内最近一段连续静止保持样本。理论力矩由每帧实测摆角计算后取平均。"
+    : "尚无有效稳态区间。需在目标指令下连续稳定至少 0.1 秒，速度不超过 0.03 rad/s，加速度不超过 0.2 rad/s²。"] });
   if (torqueAccuracy) sections.push({ id: "torque_accuracy", title: "力矩准确度与反馈比值", title_en: "Torque accuracy and feedback ratio", metrics: [
     metric("accepted_holds", "有效保持点", "Accepted holds", torqueAccuracy.points.filter(p => p.accepted).length, ""),
     metric("paired_points", "有效往返配对点", "Paired loads", torqueAccuracy.paired_points, ""),
@@ -927,7 +998,7 @@ export function analyzeExperiment(data: El05ExperimentData): El05ExperimentAnaly
     metric("stable_platforms", "有效稳定平台", "Stable plateaus", staticTorque.platforms.length, ""),
     metric("target_holding_peak", "目标角最大理论保持力矩", "Peak target holding torque", staticHoldingPeak, EL05_TORQUE_UNIT),
     metric("drive_torque_limit", "本组驱动力矩上限", "Run drive torque limit", torqueLimit, EL05_TORQUE_UNIT,
-      "优先使用开始时读取的 0x700B；读数不可用时显示 EL05 的 6 Nm 峰值 / 协议量程上限。"),
+      data.protocol === "HexMeow" ? "按驱动器峰值和现有千分比限值计算，测试上限为 6 Nm。" : "优先使用开始时读取的 0x700B；读数不可用时显示 EL05 的 6 Nm 峰值 / 协议量程上限。"),
     metric("effective_torque_constant", "重力负载 / Iq 回归斜率", "Gravity load / Iq slope", staticTorque.torque_constant_nm_per_a, `${EL05_TORQUE_UNIT}/A`),
     metric("torque_intercept", "转矩回归截距", "Torque regression intercept", staticTorque.intercept_nm, EL05_TORQUE_UNIT),
     metric("torque_r2", "转矩回归 R²", "Torque regression R²", staticTorque.r_squared, ""),
@@ -1033,6 +1104,7 @@ export function analyzeExperiment(data: El05ExperimentData): El05ExperimentAnaly
   ], notes: [...(thermal.reason ? [thermal.reason] : []), "开始/结束取首尾 10% 样本均值；温升斜率覆盖实际记录全程。无法仅凭单次温升判断持续额定转矩或热稳态。"] });
   return { kind, sample_count: points.length, duration_s: duration, quality, sections, limitations, tracking,
     static_torque: staticTorque, ...(staticFriction ? { static_friction: staticFriction } : {}),
+    ...(singlePoint ? { single_point: singlePoint } : {}),
     ...(torqueAccuracy ? { torque_accuracy: torqueAccuracy } : {}), friction, free_decay: freeDecay, frequency_response: frequencyResponse, impedance, thermal, motion };
 }
 
@@ -1048,10 +1120,14 @@ export function experimentJson(data: El05ExperimentData, includeDerivedSamples =
       (pendulum as typeof pendulum & { extra_inertia_kg_m2?: number }).extra_inertia_kg_m2 ?? 0) } : null,
     analysis: analyzeExperiment(data),
     ...(includeDerivedSamples ? { derived_samples: deriveExperimentSamples(data) } : {}),
-    time_source: "host monotonic CAN receive time; no drive timestamp",
+    time_source: data.protocol === "HexMeow"
+      ? "host monotonic CAN receive time; velocity from TPDO1 position and drive timestamp deltas"
+      : "host monotonic CAN receive time; no drive timestamp",
     torque_unit: EL05_TORQUE_UNIT,
-    torque_feedback_range_nm: [-EL05_TORQUE_LIMIT_NM, EL05_TORQUE_LIMIT_NM],
-    torque_source: "drive feedback estimate; not a torque sensor",
+    ...(data.protocol === "HexMeow"
+      ? { velocity_source: "position delta / drive timestamp delta", temperature_source: "maximum of drive and motor temperatures",
+        torque_source: "drive feedback permille scaled by drive peak torque" }
+      : { torque_feedback_range_nm: [-EL05_TORQUE_LIMIT_NM, EL05_TORQUE_LIMIT_NM], torque_source: "drive feedback estimate; not a torque sensor" }),
     pendulum_angle_definition: "theta_rad = unwrapped_position_rad - downward_zero_rad; use for gravity analysis only when zero_measured is true",
   }, null, 2);
 }
@@ -1061,11 +1137,13 @@ export function experimentCsv(data: El05ExperimentData): string {
     "torque_nm", "current_a", "current_age_ms", "dictionary_velocity_rad_s", "dictionary_velocity_age_ms",
     "temperature_c", "fault_bits", "status_code", "target_sequence", "target_age_ms"] as const;
   const derived = deriveExperimentSamples(data);
+  const singlePoint = data.status.config?.kind === "SinglePointHold";
   const derivedFields = ["relative_position_rad", "angle_rad", "acceleration_rad_s2", "gravity_torque_nm", "target_holding_torque_nm", "inertial_torque_nm",
     "friction_torque_nm", "position_error_rad", "velocity_error_rad_s", "fresh_current_a"] as const;
   const headers = [...fields, "can_id_hex", "payload_hex", "target_position_rad", "target_velocity_rad_s", "target_torque_nm", "kp", "kd", "motor_id", "uid",
     "derived_velocity_rad_s", "target_unwrapped_position_rad", ...derivedFields, "static_friction_direction", "static_friction_phase", "protocol", "feedback_velocity_bits",
-    "accuracy_hold_index", "accuracy_target_torque_nm", "accuracy_increasing", "accuracy_hold_completed", "accuracy_feedback_error_nm", "accuracy_feedback_theory_ratio"];
+    "accuracy_hold_index", "accuracy_target_torque_nm", "accuracy_increasing", "accuracy_hold_completed", "accuracy_feedback_error_nm", "accuracy_feedback_theory_ratio",
+    ...(singlePoint ? ["single_point_target_angle_rad", "single_point_feedback_error_nm"] : [])];
   const passes = staticFrictionPasses(data).reverse();
   const rows = data.samples.map((sample, i) => {
     const target = sample.target?.kind === "Mit" ? sample.target : null;
@@ -1079,7 +1157,8 @@ export function experimentCsv(data: El05ExperimentData): string {
       derived[i].velocity_rad_s ?? "", derived[i].target_position_rad ?? "", ...derivedFields.map(field => derived[i][field] ?? ""),
       pass ? pass.direction ?? Math.sign(data.status.config?.torque_nm ?? 1) : "", phase, data.protocol ?? "Native", feedbackVelocityBits(data),
       hold?.index ?? "", hold?.target_torque_nm ?? "", hold?.increasing ?? "", hold?.completed ?? "",
-      hold && theory != null ? sample.torque_nm - theory : "", hold && theory != null && Math.abs(theory) >= 0.1 ? sample.torque_nm / theory : ""].join(",");
+      hold && theory != null ? sample.torque_nm - theory : "", hold && theory != null && Math.abs(theory) >= 0.1 ? sample.torque_nm / theory : "",
+      ...(singlePoint ? [data.status.config?.center_angle_rad, derived[i].single_point_error_nm ?? ""] : [])].join(",");
   });
   return [headers.join(","), ...rows].join("\r\n") + "\r\n";
 }

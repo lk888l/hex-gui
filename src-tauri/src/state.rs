@@ -162,6 +162,8 @@ pub struct AppState {
     pub el05: Mutex<Option<Arc<crate::el05::El05Session>>>,
     /// Independent standard-frame MIT application, with opt-in manual extensions.
     pub standard_mit: Mutex<Option<Arc<crate::el05::El05Session>>>,
+    /// Pendulum bench for drives implementing the Hex-Meow motor protocol.
+    pub meow_test: Mutex<Option<Arc<crate::el05::El05Session>>>,
     /// Independent Unitree J288/S288 USB serial session; never opens CAN.
     pub unitree_servo: Mutex<Option<Arc<crate::unitree_servo::ServoSession>>>,
     /// Unit RollerCAN protocol monitor attached to the manager-owned `CanBus`.

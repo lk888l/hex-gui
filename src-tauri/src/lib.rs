@@ -19,6 +19,7 @@ mod dto;
 mod arm_axis3;
 mod el05;
 mod el05_commands;
+mod meow_test_commands;
 mod standard_mit_commands;
 mod friction_calibration;
 mod hopea3;
@@ -307,6 +308,20 @@ pub fn run() {
             standard_mit_commands::mit_stop_gravity_compensation,
             standard_mit_commands::mit_axis3_model,
             standard_mit_commands::mit_capture_axis3_reference,
+            meow_test_commands::meow_test_connect,
+            meow_test_commands::meow_test_disconnect,
+            meow_test_commands::meow_test_get_state,
+            meow_test_commands::meow_test_scan,
+            meow_test_commands::meow_test_select_motor,
+            meow_test_commands::meow_test_enable,
+            meow_test_commands::meow_test_stop,
+            meow_test_commands::meow_test_clear_fault,
+            meow_test_commands::meow_test_send_target,
+            meow_test_commands::meow_test_start_experiment,
+            meow_test_commands::meow_test_experiment_data,
+            meow_test_commands::meow_test_capture_gravity_reference,
+            meow_test_commands::meow_test_start_gravity_compensation,
+            meow_test_commands::meow_test_stop_gravity_compensation,
             commands::list_devices,
             authenticity::authenticity_inspect,
             authenticity::authenticity_verify_online,

@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App, Button, Card, Checkbox, Collapse, Descriptions, Input, InputNumber, Progress, Select, Space, Table, Tag, Typography } from "antd";
-import { el05Api, type MotorWorkspaceApi, type El05Protocol, type El05ExperimentConfig, type El05ExperimentData, type El05ExperimentKind, type El05State } from "../el05Api";
+import { el05Api, type MotorBenchApi, type El05Protocol, type El05ExperimentConfig, type El05ExperimentData, type El05ExperimentKind, type El05State } from "../el05Api";
 import { analyzeExperiment, EL05_TORQUE_LIMIT_NM, EL05_TORQUE_UNIT, experimentCsv, experimentJson, pendulumModel, staticHoldingTorquePeakNm } from "../el05Experiment";
 import { errMsg } from "../api";
+import { fmtNum } from "../format";
 import { DEFAULT_TORQUE_ACCURACY, TORQUE_ACCURACY_MAX_TEMPERATURE_C } from "../el05TorqueAccuracy";
 import { gravityReadiness } from "../el05Gravity";
 import { El05ExperimentResults, experimentReport, loadRecords, makeRecord, metricLabel, metricValue, parseExperimentJson, runKey, staticFrictionStatusText, storeRecords, thin, type ExperimentRecord } from "./El05ExperimentResults";
 
 const KINDS: { value: El05ExperimentKind; cn: string; en: string; description: [string, string]; preset: Partial<El05ExperimentConfig> }[] = [
+  { value: "SinglePointHold", cn: "单点位置与力矩", en: "Single-point position & torque", description: ["以自然下垂为 0°，用 MIT 位置控制直接发送一个带正负号的目标角并保持。目标速度和前馈力矩均为零。摆锤静止后，用实测摆角计算理论保持力矩，与驱动反馈比较。", "With the freely hanging pendulum at 0°, command one signed angle in MIT position control with zero target velocity and zero feedforward torque. Once the pendulum settles, compare the theoretical holding torque at its measured angle with drive feedback."], preset: { duration_s: 10, center_angle_rad: Math.PI / 12, kp: 12, kd: 0.5, gravity_compensation: false } },
   { value: "TorqueAccuracy", cn: "力矩准确度测试", en: "Torque accuracy", description: ["将理论力矩换算为 MIT 位置，逐点保持并递增、回扫。对比实际摆角对应的重力矩和电机反馈总力矩，分析比值及变化边界；该比值需独立验证后才能用于发送补偿。保持前的移动时间单独计算；超温或扫描完成后先回已标定零点，确认静止后停机。", "Converts theoretical loads to MIT positions and holds each point on ascending and descending sweeps. Compares measured-angle gravity torque with total drive feedback to analyze ratios and boundaries; ratios need independent validation before use as command corrections. Travel time is separate from dwell time. On temperature limit or completion, returns to the calibrated zero and stops after settling."], preset: {} },
   { value: "Record", cn: "自由衰减 / 被动记录", en: "Free decay / passive recording", description: ["自动停机后记录。手动拨动并释放摆锤，估算周期、阻尼比与衰减，并结合重力和惯量辨识摩擦。", "Automatically stops the drive and records. Deflect and release the pendulum to estimate period, damping and decay; gravity and inertia support friction estimation."], preset: { duration_s: 20 } },
   { value: "StaticFriction", cn: "静摩擦标定 · 双向小角度起动", en: "Static friction · bidirectional breakaway", description: ["将摆锤自然垂直下垂后开始。默认依次测正、反两个方向：确认静止，从零缓慢增加转矩；检测到微小起动便撤去斜坡，回位并重新确认静止后测反向，最后回位停止。两个方向的起动事件独立保存。", "Start with the pendulum naturally hanging down. By default tests positive then negative: confirms rest, ramps torque from zero, detects small motion, returns and confirms rest again before reversing. Returns and stops after the second direction; each direction keeps independent onset events."], preset: { duration_s: 45, friction_direction: "Both", torque_nm: 0.6, torque_ramp_rate_nm_s: 0.02, max_excursion_rad: 3 * Math.PI / 180, motion_threshold_rad: 0.15 * Math.PI / 180, motion_confirm_s: 0.04, settle_time_s: 0.5, kp: 8, kd: 0.8, gravity_compensation: false } },
@@ -24,7 +26,7 @@ const KINDS: { value: El05ExperimentKind; cn: string; en: string; description: [
 const DEFAULT_CONFIG: El05ExperimentConfig = { kind: "Record", duration_s: 20, velocity_rad_s: 0.3, torque_nm: 0.3, kp: 8, kd: 0.5, center_angle_rad: 0, position_amplitude_rad: 0.25, frequency_start_hz: 0.1, frequency_end_hz: 2, gravity_compensation: false, disturbance_torque_nm: 0.15, max_temperature_c: 0, torque_ramp_rate_nm_s: 0.02, max_excursion_rad: 3 * Math.PI / 180, motion_threshold_rad: 0.15 * Math.PI / 180, motion_confirm_s: 0.04, settle_time_s: 0.5 };
 const POSITION_KINDS: El05ExperimentKind[] = ["StaticTorque", "PositionSteps", "SineSweep", "Impedance", "ThermalHold", "SlowTriangle"];
 
-export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refresh, onWorkingChange, api = el05Api, protocol = "Native", accuracyMode = false, onAccuracyModeChange }: { state: El05State | null; zh: boolean; busy: boolean; coordinateRevision: number; refresh: () => Promise<void>; onWorkingChange: (working: boolean) => void; api?: MotorWorkspaceApi; protocol?: El05Protocol; accuracyMode?: boolean; onAccuracyModeChange?: (accuracy: boolean) => void }) {
+export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refresh, onWorkingChange, api = el05Api, protocol = "Native", accuracyMode = false, onAccuracyModeChange }: { state: El05State | null; zh: boolean; busy: boolean; coordinateRevision: number; refresh: () => Promise<void>; onWorkingChange: (working: boolean) => void; api?: MotorBenchApi; protocol?: El05Protocol; accuracyMode?: boolean; onAccuracyModeChange?: (accuracy: boolean) => void }) {
   const tr = (cn: string, en: string) => zh ? cn : en;
   const { message } = App.useApp();
   const [working, setWorkingState] = useState(false);
@@ -36,6 +38,8 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
     torque_accuracy: { ...DEFAULT_TORQUE_ACCURACY } });
   const config = accuracyMode ? accuracyConfig : benchConfig;
   const setConfig = accuracyMode ? setAccuracyConfig : setBenchConfig;
+  const singlePoint = config.kind === "SinglePointHold";
+  const usesCapturedReference = accuracyMode || singlePoint;
   const [benchMass, setBenchMass] = useState(1);
   const [accuracyMass, setAccuracyMass] = useState(3);
   const mass = accuracyMode ? accuracyMass : benchMass;
@@ -46,8 +50,8 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
   const [benchDownwardZero, setDownwardZero] = useState(0);
   const [benchZeroMeasured, setZeroMeasured] = useState(false);
   const reference = state?.gravity_compensation?.reference;
-  const downwardZero = accuracyMode ? reference?.position_rad ?? 0 : benchDownwardZero;
-  const zeroMeasured = accuracyMode ? !!reference && reference.motor_id === state?.motor_id : benchZeroMeasured;
+  const downwardZero = usesCapturedReference ? reference?.position_rad ?? 0 : benchDownwardZero;
+  const zeroMeasured = usesCapturedReference ? !!reference && reference.motor_id === state?.motor_id : benchZeroMeasured;
   const [live, setLive] = useState<El05ExperimentData | null>(null);
   const liveRef = useRef<El05ExperimentData | null>(null);
   const [records, setRecords] = useState<ExperimentRecord[]>(() => loadRecords(protocol));
@@ -138,6 +142,12 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
   const active = !!state?.connected && !!state.experiment?.active;
   const locked = busy || working || active || !!state?.gravity_compensation?.active;
   const kind = KINDS.find(item => item.value === config.kind)!;
+  let description = kind.description[zh ? 0 : 1];
+  if (protocol === "HexMeow" && config.kind === "StaticTorque") {
+    description = tr("分 12 段从不同方向接近中心、半幅与全幅位置，比较静止时的理论重力矩和驱动反馈转矩。", "Hold twelve positions at center, half and full amplitude from different directions. Compare settled drive torque with theoretical gravity torque.");
+  } else if (protocol === "HexMeow" && config.kind === "ThermalHold") {
+    description = tr("保持设定中心角，记录温升、位置漂移及热态保持误差。最长 3600 s。", "Hold the center angle and measure heating, position drift and hot holding error for up to 3600 s.");
+  }
   const positional = POSITION_KINDS.includes(config.kind);
   const staticFriction = config.kind === "StaticFriction";
   const statusConfig = status?.config ?? config;
@@ -149,9 +159,22 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
     : 100 * (status?.elapsed_s ?? 0) / plannedDuration;
   const model = pendulumModel(mass, lengthMm / 1000, armMass);
   const accuracy = config.torque_accuracy ?? DEFAULT_TORQUE_ACCURACY;
-  const accuracyReadiness = gravityReadiness(state, { busy: busy || working || stopping,
+  const referenceReadiness = gravityReadiness(state, { busy: busy || working || stopping,
     validModel: model.gravityNm > 0, insufficientTorque: false });
-  const accuracyProblem = accuracyMode && (!(accuracy.end_nm > accuracy.start_nm) || accuracy.end_nm > model.gravityNm
+  const torqueLimit = state?.torque_limit_nm ?? EL05_TORQUE_LIMIT_NM;
+  const singlePointAngle = config.center_angle_rad ?? 0;
+  const singlePointTargetTorque = model.gravityNm * Math.sin(singlePointAngle);
+  const singlePointOutOfRange = zeroMeasured && Math.abs(downwardZero + singlePointAngle) > 12.57;
+  const singlePointOverloaded = Math.abs(singlePointTargetTorque) > torqueLimit;
+  const holding = active && status?.config?.kind === "SinglePointHold" ? status.config : null;
+  const heldGeometry = holding?.pendulum;
+  const measuredAngle = heldGeometry && referenceReadiness.fresh && state?.enabled && state.unwrapped_position_rad != null
+    ? state.unwrapped_position_rad - heldGeometry.downward_zero_rad : null;
+  const measuredTheory = heldGeometry && measuredAngle != null
+    ? pendulumModel(heldGeometry.mass_kg, heldGeometry.length_m, heldGeometry.arm_mass_kg).gravityNm * Math.sin(measuredAngle) : null;
+  const driveTorque = measuredAngle != null ? state?.torque_nm : null;
+  const torqueLimitLabel = protocol === "HexMeow" ? tr("测试转矩上限", "Test torque limit") : protocol === "StandardMit" ? tr("协议量程上限", "Protocol torque range") : tr("EL05 峰值", "EL05 peak");
+  const accuracyProblem = accuracyMode && (accuracy.end_nm > torqueLimit || !(accuracy.end_nm > accuracy.start_nm) || accuracy.end_nm > model.gravityNm
     || accuracy.step_nm < 0.01 || accuracy.hold_s < 0.3 || Math.ceil((accuracy.end_nm - accuracy.start_nm) / accuracy.step_nm - 1e-9) * 2 + 1 > 401);
   const accuracyStatus = status?.torque_accuracy;
   const accuracyStatusText = accuracyStatus ? [
@@ -169,7 +192,7 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
   const update = (key: keyof El05ExperimentConfig, value: number | boolean) => setConfig(previous => ({ ...previous, [key]: value }));
   const field = (label: string, key: keyof El05ExperimentConfig, min: number, max: number, step: number) => <label className="el05-field">
     <Typography.Text type="secondary">{label}</Typography.Text><InputNumber disabled={locked} value={config[key] as number} min={min} max={max} step={step} onChange={value => { if (value != null) update(key, value); }} /></label>;
-  const angleField = (label: string, key: "max_excursion_rad" | "motion_threshold_rad", fallbackDeg: number, min: number, max: number, step: number) => <label className="el05-field">
+  const angleField = (label: string, key: "max_excursion_rad" | "motion_threshold_rad" | "center_angle_rad", fallbackDeg: number, min: number, max: number, step: number) => <label className="el05-field">
     <Typography.Text type="secondary">{label}</Typography.Text><InputNumber disabled={locked} value={Number(((config[key] ?? fallbackDeg * Math.PI / 180) * 180 / Math.PI).toFixed(4))} min={min} max={max} step={step} onChange={value => {
       if (value == null) return;
       const radians = value * Math.PI / 180;
@@ -186,7 +209,7 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
     if (!data?.samples.length) return;
     const result = selected === "live" ? analyzeExperiment(data) : selectedRecord!.analysis;
     const name = selected === "live" ? runName.trim() || `${zh ? KINDS.find(item => item.value === data.status.config?.kind)?.cn : data.status.config?.kind}` : selectedRecord!.name;
-    const stem = `${protocol === "StandardMit" ? "mit" : "el05"}-${data.motor_id}-${data.status.config?.kind}-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    const stem = `${protocol === "HexMeow" ? "hex-meow" : protocol === "StandardMit" ? "mit" : "el05"}-${data.motor_id}-${data.status.config?.kind}-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     if (format === "csv") download(`${stem}.csv`, experimentCsv(data), "text/csv;charset=utf-8");
     else if (format === "md") download(`${stem}-report.md`, experimentReport(data, result, name, zh, selectedRecord?.reduced), "text/markdown;charset=utf-8");
     else {
@@ -204,7 +227,9 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
         archive(liveRef.current);
       }
       pollGeneration.current++;
-      await api.startExperiment({ ...config, ...(accuracyMode ? { gravity_compensation: true, torque_accuracy: { ...accuracy, reference_id: reference?.id ?? "" } } : {}), pendulum: { mass_kg: mass, length_m: lengthMm / 1000, arm_mass_kg: armMass,
+      await api.startExperiment({ ...config, reference_id: singlePoint ? reference?.id : undefined,
+        ...(singlePoint ? { velocity_rad_s: 0, torque_nm: 0, gravity_compensation: false } : {}),
+        ...(accuracyMode ? { gravity_compensation: true, torque_accuracy: { ...accuracy, reference_id: reference?.id ?? "" } } : {}), pendulum: { mass_kg: mass, length_m: lengthMm / 1000, arm_mass_kg: armMass,
         extra_inertia_kg_m2: extraInertia, downward_zero_rad: downwardZero, zero_measured: zeroMeasured } });
       setSelected("live");
       await refresh();
@@ -239,12 +264,12 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
     if (!displayedData?.status.config) return;
     const previous = displayedData.status.config;
     const reuseAccuracy = previous.kind === "TorqueAccuracy";
-    (reuseAccuracy ? setAccuracyConfig : setBenchConfig)({ ...DEFAULT_CONFIG, ...previous, ...(reuseAccuracy ? { gravity_compensation: true } : {}), origin_position_rad: undefined });
+    (reuseAccuracy ? setAccuracyConfig : setBenchConfig)({ ...DEFAULT_CONFIG, ...previous, ...(reuseAccuracy ? { gravity_compensation: true } : {}), reference_id: undefined, origin_position_rad: undefined });
     onAccuracyModeChange?.(reuseAccuracy);
     if (previous.pendulum) {
       (reuseAccuracy ? setAccuracyMass : setBenchMass)(previous.pendulum.mass_kg); setLengthMm(previous.pendulum.length_m * 1000); setArmMass(previous.pendulum.arm_mass_kg);
       setExtraInertia(previous.pendulum.extra_inertia_kg_m2 ?? 0);
-      if (!reuseAccuracy) { setDownwardZero(previous.pendulum.downward_zero_rad); setZeroMeasured(previous.pendulum.zero_measured); }
+      if (!reuseAccuracy && previous.kind !== "SinglePointHold") { setDownwardZero(previous.pendulum.downward_zero_rad); setZeroMeasured(previous.pendulum.zero_measured); }
     }
     message.success(tr("已载入该组工况与几何参数", "Loaded this run's configuration and geometry"));
   };
@@ -265,12 +290,13 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
   return <div className="el05-experiments">
     <Card size="small" title={accuracyMode ? tr("力矩准确度测试", "Torque accuracy test") : tr("摆锤电机性能测试台", "Pendulum motor test bench")} extra={<Tag color={active ? "processing" : "default"}>{active ? tr("测试中", "Running") : tr("就绪", "Ready")}</Tag>}>
       {!accuracyMode && <div className="el05-experiment-presets">
-        {KINDS.filter(item => item.value !== "TorqueAccuracy").map(item => <button type="button" disabled={locked} key={item.value} className={`el05-experiment-preset${config.kind === item.value ? " el05-experiment-preset--selected" : ""}`} onClick={() => setConfig(previous => ({ ...previous, center_angle_rad: 0, ...item.preset, kind: item.value }))}>{zh ? item.cn : item.en}</button>)}
+        {KINDS.filter(item => item.value !== "TorqueAccuracy" && (item.value !== "SinglePointHold" || protocol === "HexMeow")).map(item => <button type="button" disabled={locked} key={item.value} className={`el05-experiment-preset${config.kind === item.value ? " el05-experiment-preset--selected" : ""}`} onClick={() => setConfig(previous => ({ ...previous, center_angle_rad: 0, ...item.preset, kind: item.value }))}>{zh ? item.cn : item.en}</button>)}
       </div>}
-      <Typography.Paragraph className="el05-experiment-description">{kind.description[zh ? 0 : 1]}</Typography.Paragraph>
-      {staticHoldingPeak !== null && <Alert showIcon type={staticHoldingPeak > EL05_TORQUE_LIMIT_NM ? "warning" : "info"}
-        message={tr(`目标角最大理论保持力矩 ${staticHoldingPeak.toFixed(3)} ${EL05_TORQUE_UNIT} · ${protocol === "StandardMit" ? "协议量程上限" : "EL05 峰值"} ${EL05_TORQUE_LIMIT_NM} ${EL05_TORQUE_UNIT}`, `Peak target holding torque ${staticHoldingPeak.toFixed(3)} ${EL05_TORQUE_UNIT} · ${protocol === "StandardMit" ? "Protocol torque range" : "EL05 peak"} ${EL05_TORQUE_LIMIT_NM} ${EL05_TORQUE_UNIT}`)}
-        description={staticHoldingPeak > EL05_TORQUE_LIMIT_NM
+      <Typography.Paragraph className="el05-experiment-description">{description}</Typography.Paragraph>
+      {protocol === "HexMeow" && <Typography.Paragraph type="secondary">{tr("转矩按电机上报的峰值和转矩千分比计算。速度由位置差分得到；该协议的测试记录不含 Iq 电流。", "Torque uses drive-reported peak torque and torque permille. Speed is derived from position. Iq is unavailable in these recordings.")}</Typography.Paragraph> }
+      {staticHoldingPeak !== null && <Alert showIcon type={staticHoldingPeak > torqueLimit ? "warning" : "info"}
+        message={tr(`目标角最大理论保持力矩 ${staticHoldingPeak.toFixed(3)} ${EL05_TORQUE_UNIT} · ${torqueLimitLabel} ${torqueLimit} ${EL05_TORQUE_UNIT}`, `Peak target holding torque ${staticHoldingPeak.toFixed(3)} ${EL05_TORQUE_UNIT} · ${torqueLimitLabel} ${torqueLimit} ${EL05_TORQUE_UNIT}`)}
+        description={staticHoldingPeak > torqueLimit
           ? tr("部分目标角的重力保持需求已超过控制量程，请减小摆角或负载。理论力矩与驱动反馈均为 Nm；驱动实际设置的力矩上限还可能更低。", "Some target angles require more gravity holding torque than the control range. Reduce the angle or load. Theory and drive feedback both use Nm; the configured drive limit may be lower.")
           : tr("理论值按负载几何计算，单位与驱动反馈相同；还需为摩擦和运动加减速留出力矩余量。", "The theoretical value uses load geometry in the same unit as drive feedback. Allow torque margin for friction and acceleration.")} />}
       <div className="el05-target__fields">
@@ -278,8 +304,8 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
         {!accuracyMode && field(staticFriction ? tr("每方向超时 (s)", "Timeout per direction (s)") : tr("测试时长 (s)", "Duration (s)"), "duration_s", 2, 3600, 1)}
         {accuracyMode && <>
           {([
-            ["start_nm", tr("起始理论力矩 (Nm)", "Start load (Nm)"), 0.1, 5.9, 0.05],
-            ["end_nm", tr("结束理论力矩 (Nm)", "End load (Nm)"), 0.1, 5.9, 0.05],
+            ["start_nm", tr("起始理论力矩 (Nm)", "Start load (Nm)"), 0.1, Math.min(5.9, torqueLimit), 0.05],
+            ["end_nm", tr("结束理论力矩 (Nm)", "End load (Nm)"), 0.1, Math.min(5.9, torqueLimit), 0.05],
             ["step_nm", tr("力矩步长 (Nm)", "Load step (Nm)"), 0.01, 0.5, 0.01],
             ["hold_s", tr("每点停留 (s)", "Dwell per point (s)"), 0.3, 30, 0.1],
             ["move_speed_rad_s", tr("移动 / 回零速度 (rad/s)", "Move / return speed (rad/s)"), 0.05, 0.5, 0.05],
@@ -291,7 +317,7 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
           {field("Kp (Nm/rad)", "kp", 1, 500, 1)}
         </>}
         {config.kind === "VelocitySteps" && field(tr("速度幅值 (rad/s)", "Speed amplitude (rad/s)"), "velocity_rad_s", 0.001, 50, 0.05)}
-        {config.kind === "TorqueRamp" && field(tr("斜坡终点转矩 (Nm，带符号)", "Ramp endpoint (Nm, signed)"), "torque_nm", -6, 6, 0.05)}
+        {config.kind === "TorqueRamp" && field(tr("斜坡终点转矩 (Nm，带符号)", "Ramp endpoint (Nm, signed)"), "torque_nm", -torqueLimit, torqueLimit, 0.05)}
         {staticFriction && <>
           <label className="el05-field"><Typography.Text type="secondary">{tr("测试方向", "Test directions")}</Typography.Text>
             <Select disabled={locked} value={config.friction_direction ?? "Both"} onChange={value => setConfig(previous => ({ ...previous, friction_direction: value }))} options={[
@@ -299,22 +325,26 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
               { value: "Positive", label: tr("仅正向 (+)", "Positive (+) only") },
               { value: "Negative", label: tr("仅反向 (−)", "Negative (−) only") },
             ]} /></label>
-          {field(tr("最大转矩幅值 (Nm)", "Maximum torque magnitude (Nm)"), "torque_nm", 0.001, 6, 0.05)}
+          {field(tr("最大转矩幅值 (Nm)", "Maximum torque magnitude (Nm)"), "torque_nm", 0.001, torqueLimit, 0.05)}
           {field(tr("转矩增加速率 (Nm/s)", "Torque ramp rate (Nm/s)"), "torque_ramp_rate_nm_s", 0.001, 1, 0.005)}
           {angleField(tr("最大偏转角 (°)", "Maximum excursion (°)"), "max_excursion_rad", 3, 0.3, 30, 0.5)}
           {angleField(tr("起动检测位移 (°)", "Motion threshold (°)"), "motion_threshold_rad", 0.15, 0.05, Math.max(0.05, (config.max_excursion_rad ?? 3 * Math.PI / 180) * 180 / Math.PI - 0.01), 0.05)}
         </>}
         {positional && field(tr("中心角 (rad)", "Center angle (rad)"), "center_angle_rad", -12, 12, 0.05)}
+        {singlePoint && <>
+          {angleField(tr("相对自然下垂的目标角 (°)", "Target angle from down (°)"), "center_angle_rad", 15, -180, 180, 1)}
+          {field("Kp (Nm/rad)", "kp", 0.1, 500, 0.5)}
+        </>}
         {positional && !["Impedance", "ThermalHold"].includes(config.kind) && field(tr("位置半幅值 (rad)", "Position amplitude (rad)"), "position_amplitude_rad", 0.001, 6, 0.05)}
         {positional && field("Kp (Nm/rad)", "kp", 0, 500, 0.5)}
         {!["Record", "TorqueRamp", "StaticFriction"].includes(config.kind) && field("Kd (Nm·s/rad)", "kd", accuracyMode ? 0.1 : 0, 5, 0.05)}
         {config.kind === "SineSweep" && <>{field(tr("起始频率 (Hz)", "Start frequency (Hz)"), "frequency_start_hz", 0.01, 5, 0.05)}{field(tr("终止频率 (Hz)", "End frequency (Hz)"), "frequency_end_hz", 0.01, 5, 0.1)}</>}
-        {config.kind === "Impedance" && field(tr("扰动转矩幅值 (Nm)", "Disturbance amplitude (Nm)"), "disturbance_torque_nm", 0, 6, 0.05)}
+        {config.kind === "Impedance" && field(tr("扰动转矩幅值 (Nm)", "Disturbance amplitude (Nm)"), "disturbance_torque_nm", 0, torqueLimit, 0.05)}
         {field(accuracyMode ? tr("超温回零阈值 (°C)", "Temperature return threshold (°C)") : tr("温度上限 (°C，0 关闭)", "Temperature limit (°C, 0 off)"), "max_temperature_c", accuracyMode ? 20 : 0, accuracyMode ? TORQUE_ACCURACY_MAX_TEMPERATURE_C : 135, 5)}
       </div>
       {accuracyMode && <Alert showIcon type={accuracyProblem ? "warning" : "info"}
         message={tr(`本组最大重力矩 ${model.gravityNm.toFixed(3)} Nm · 起始角 ${accuracy.start_nm <= model.gravityNm ? (Math.asin(accuracy.start_nm / model.gravityNm) * 180 / Math.PI).toFixed(2) : "—"}°`, `Peak gravity ${model.gravityNm.toFixed(3)} Nm · starting angle ${accuracy.start_nm <= model.gravityNm ? (Math.asin(accuracy.start_nm / model.gravityNm) * 180 / Math.PI).toFixed(2) : "—"}°`)}
-        description={accuracyProblem ? tr("请保证结束力矩高于起始且不超过负载最大重力矩，往返测点不超过 401 个。", "End load must exceed start and stay within the pendulum's peak gravity; at most 401 holds per run.")
+        description={accuracyProblem ? tr("请保证结束力矩高于起始且不超过负载最大重力矩和测试转矩上限，往返测点不超过 401 个。", "End load must exceed start and stay within the peak gravity and test torque limits; at most 401 holds per run.")
           : tr("MIT 位置保持 + 重力前馈已开启：Tff=(m+ma/2)gL·sin(θ)，θ 使用实测摆角；移动、保持和回零全程补偿。理论值按实测角度计算，反馈按总维持力矩比较。每点前 40% 用于稳定，后 60% 取稳定样本；不足时可延长停留后重测。", "MIT position hold + gravity feedforward enabled: Tff=(m+ma/2)gL·sin(θ), using measured angle during travel, holding and return. Theory uses measured angle and is compared with total holding feedback. The first 40% settles; the final 60% supplies stationary samples. Increase dwell if data is insufficient.")} />}
       {staticFriction && <>
         <Typography.Paragraph type="secondary">{tr("默认起动检测仅 0.15°，角度上限默认 3°；通信与机械惯性可能产生少量越界。每方向有独立超时，回位最多另加 3 秒。双向测试共用转矩幅值和速率；回位未稳定或触发角度保护时停止后续方向。结果为起动静摩擦力矩估计（Nm），扣除重力仍需已测下垂参考。", "The default motion threshold is 0.15° and excursion limit is 3°; delay and inertia can cause some overshoot. Each direction has its own timeout plus up to 3 seconds for return. Both directions use the same torque magnitude and ramp rate. Unstable return or an angle guard ends further testing. Results estimate breakaway torque (Nm); gravity correction requires a measured downward reference.")}</Typography.Paragraph>
@@ -329,27 +359,42 @@ export function El05ExperimentPanel({ state, zh, busy, coordinateRevision, refre
         </> }]} />
       </>}
       {positional && <Typography.Paragraph type="secondary">{zeroMeasured ? tr("中心角相对于已测下垂参考；例如 0 为下垂、1.571 为水平。", "Center angle is relative to the measured downward reference: 0 is down and 1.571 is horizontal.") : tr("未测下垂参考：中心角相对于本组开始时的位置。", "Without a downward reference, the center angle is relative to the position at run start.")}</Typography.Paragraph>}
-      {!["Record", "Backdrive", "StaticFriction", "TorqueAccuracy"].includes(config.kind) && <Space wrap className="el05-experiment-compensation"><Checkbox disabled={locked} checked={config.gravity_compensation} onChange={event => update("gravity_compensation", event.target.checked)}>{tr("前馈补偿摆锤重力", "Feedforward gravity compensation")}</Checkbox><Typography.Text type="secondary">{tr("使用已测下垂参考与本组几何；参考未测时不施加补偿。", "Uses this run's geometry and measured downward reference; inactive when the reference is unmeasured.")}</Typography.Text></Space>}
-      <Collapse key={accuracyMode ? "accuracy-geometry" : "bench-geometry"} defaultActiveKey={accuracyMode ? ["geometry"] : []} ghost className="el05-experiment-geometry" items={[{ key: "geometry", label: tr(`摆锤几何与参考 · 重力矩 ${model.gravityNm.toFixed(3)} Nm · 惯量 ${(model.inertiaKgM2 + extraInertia).toFixed(5)} kg·m²`, `Pendulum geometry & reference · gravity ${model.gravityNm.toFixed(3)} Nm · inertia ${(model.inertiaKgM2 + extraInertia).toFixed(5)} kg·m²`), children: <>
+      {!["Record", "Backdrive", "StaticFriction", "TorqueAccuracy", "SinglePointHold"].includes(config.kind) && <Space wrap className="el05-experiment-compensation"><Checkbox disabled={locked} checked={config.gravity_compensation} onChange={event => update("gravity_compensation", event.target.checked)}>{tr("前馈补偿摆锤重力", "Feedforward gravity compensation")}</Checkbox><Typography.Text type="secondary">{tr("使用已测下垂参考与本组几何；参考未测时不施加补偿。", "Uses this run's geometry and measured downward reference; inactive when the reference is unmeasured.")}</Typography.Text></Space>}
+      <Collapse key={usesCapturedReference ? "captured-geometry" : "bench-geometry"} defaultActiveKey={usesCapturedReference ? ["geometry"] : []} ghost className="el05-experiment-geometry" items={[{ key: "geometry", label: tr(`摆锤几何与参考 · 重力矩 ${model.gravityNm.toFixed(3)} Nm · 惯量 ${(model.inertiaKgM2 + extraInertia).toFixed(5)} kg·m²`, `Pendulum geometry & reference · gravity ${model.gravityNm.toFixed(3)} Nm · inertia ${(model.inertiaKgM2 + extraInertia).toFixed(5)} kg·m²`), children: <>
         <div className="el05-target__fields">
           <label className="el05-field"><Typography.Text type="secondary">{tr("末端质量 (kg)", "End mass (kg)")}</Typography.Text><InputNumber disabled={locked} min={0} max={20} step={0.05} value={mass} onChange={value => setMass(value ?? 0)} /></label>
           <label className="el05-field"><Typography.Text type="secondary">{tr("轴至负重重心 (mm)", "Axis to load CoM (mm)")}</Typography.Text><InputNumber disabled={locked} min={1} max={2000} value={lengthMm} onChange={value => setLengthMm(value ?? 180)} /></label>
           <label className="el05-field"><Typography.Text type="secondary">{tr("均匀力臂质量 (kg)", "Uniform arm mass (kg)")}</Typography.Text><InputNumber disabled={locked} min={0} max={20} step={0.01} value={armMass} onChange={value => setArmMass(value ?? 0)} /></label>
-          <label className="el05-field"><Typography.Text type="secondary">{tr("额外惯量 (kg·m²)", "Additional inertia (kg·m²)")}</Typography.Text><InputNumber disabled={locked} min={0} max={10} step={0.0001} value={extraInertia} onChange={value => setExtraInertia(value ?? 0)} /></label>
-          <label className="el05-field"><Typography.Text type="secondary">{tr("下垂参考 θ₀ (rad)", "Downward reference θ₀ (rad)")}</Typography.Text><InputNumber disabled={locked || accuracyMode} min={-1e6} max={1e6} step={0.001} value={accuracyMode && !reference ? null : downwardZero} onChange={value => { if (value != null) { setDownwardZero(value); setZeroMeasured(true); } }} /></label>
+          {!singlePoint && <label className="el05-field"><Typography.Text type="secondary">{tr("额外惯量 (kg·m²)", "Additional inertia (kg·m²)")}</Typography.Text><InputNumber disabled={locked} min={0} max={10} step={0.0001} value={extraInertia} onChange={value => setExtraInertia(value ?? 0)} /></label>}
+          <label className="el05-field"><Typography.Text type="secondary">{tr("下垂参考 θ₀ (rad)", "Downward reference θ₀ (rad)")}</Typography.Text><InputNumber disabled={locked || usesCapturedReference} min={-1e6} max={1e6} step={0.001} value={usesCapturedReference && !zeroMeasured ? null : downwardZero} onChange={value => { if (value != null) { setDownwardZero(value); setZeroMeasured(true); } }} /></label>
         </div>
-        <Space wrap><Button disabled={accuracyMode ? !accuracyReadiness.canCapture : locked || state?.unwrapped_position_rad == null} onClick={async () => {
-          if (accuracyMode) {
+        <Space wrap><Button disabled={usesCapturedReference ? !referenceReadiness.canCapture : locked || state?.unwrapped_position_rad == null} onClick={async () => {
+          if (usesCapturedReference) {
             setWorking(true);
             try { await api.captureGravityReference(); await refresh(); }
             catch (error) { message.error(errMsg(error)); }
             finally { setWorking(false); }
           } else { setDownwardZero(state!.unwrapped_position_rad!); setZeroMeasured(true); }
-        }}>{tr("将当前角记为下垂参考", "Use current angle as downward reference")}</Button><Checkbox disabled={locked || accuracyMode} checked={zeroMeasured} onChange={event => setZeroMeasured(event.target.checked)}>{tr("下垂参考已测定", "Downward reference measured")}</Checkbox><Typography.Text type="secondary">θ={zeroMeasured && state?.unwrapped_position_rad != null ? (state.unwrapped_position_rad - downwardZero).toFixed(4) : "—"} rad</Typography.Text></Space>
-        {accuracyMode && <Typography.Paragraph type="secondary">{tr("与零重力保持共用当前连接的标定零点。先停止电机，将摆锤自然下垂并静止后记录；重连、改零点或反馈中断后重新标定。手动停止按钮始终立即失能。", "Shares the current connection's zero with gravity compensation. Stop the motor, let the pendulum hang still, then capture. Recapture after reconnecting, zero changes or feedback gaps. Manual Stop always disables immediately.")}</Typography.Paragraph>}
+        }}>{tr("将当前角记为下垂参考", "Use current angle as downward reference")}</Button><Checkbox disabled={locked || usesCapturedReference} checked={zeroMeasured} onChange={event => setZeroMeasured(event.target.checked)}>{tr("下垂参考已测定", "Downward reference measured")}</Checkbox><Typography.Text type="secondary">θ={zeroMeasured && state?.unwrapped_position_rad != null ? (state.unwrapped_position_rad - downwardZero).toFixed(4) : "—"} rad</Typography.Text></Space>
+        {usesCapturedReference && <Typography.Paragraph type="secondary">{tr("与零重力保持共用当前连接的标定零点。先停止电机，将摆锤自然下垂并静止后记录；重连、改零点或反馈中断后重新标定。手动停止按钮始终立即失能。", "Shares the current connection's zero with gravity compensation. Stop the motor, let the pendulum hang still, then capture. Recapture after reconnecting, zero changes or feedback gaps. Manual Stop always disables immediately.")}</Typography.Paragraph>}
         <Typography.Paragraph type="secondary" className="el05-experiment-notes">{tr("把摆锤放在竖直向下的位置后取当前角。该参考只用于中心角、重力模型和分析，不修改电机机械零位。开始时冻结本组参数；重连、更换电机或修改机械零位后重新测定。模型 J=mL²+maL²/3+额外惯量，重力矩=(m+ma/2)gL·sin(θ)。", "Place the pendulum vertically down before capturing its angle. This reference defines center angles, gravity and analysis without changing the drive zero. Values are frozen at run start; remeasure after reconnecting, changing motors or changing the drive zero. J=mL²+maL²/3+additional inertia; gravity torque=(m+ma/2)gL·sin(θ).")}</Typography.Paragraph>
       </> }]} />
-      <div className="el05-experiment-actions"><Button type="primary" size="large" disabled={!state?.online || locked || (accuracyMode && (!accuracyReadiness.canStart || accuracyProblem))} loading={working} onClick={() => void start()}>{staticFriction ? tr("自然下垂后开始标定", "Start calibration from natural rest") : tr("一键开始测试", "Start experiment")}</Button><Button danger type="primary" size="large" disabled={!state?.attached} loading={stopping} onClick={() => void stop()}>{tr("停止测试和电机", "Stop experiment & motor")}</Button><Typography.Text type="secondary">{accuracyMode ? tr("完成 / 超温先回标定零点，再停机；急停、故障或通信中断立即停机。", "Completion / temperature limit returns to calibrated zero before stopping; emergency stop, faults or communication loss stop immediately.") : tr("自动准备模式并使能；结束后停机。", "Automatically prepares and enables the drive; stops at completion.")}</Typography.Text></div>
+      {singlePoint && <>
+        <Descriptions size="small" bordered column={{ xs: 1, sm: 2 }} title={tr("单点力矩对照", "Single-point torque comparison")}>
+          <Descriptions.Item label={tr("目标摆角", "Target angle")}>{fmtNum(singlePointAngle * 180 / Math.PI, 2)}°</Descriptions.Item>
+          <Descriptions.Item label={tr("目标角理论保持力矩", "Theory at target angle")}>{fmtNum(singlePointTargetTorque)} Nm</Descriptions.Item>
+          {holding && <>
+            <Descriptions.Item label={tr("实测摆角", "Measured angle")}>{fmtNum(measuredAngle == null ? null : measuredAngle * 180 / Math.PI, 2)}°</Descriptions.Item>
+            <Descriptions.Item label={tr("角度误差（实测 − 目标）", "Angle error (measured − target)")}>{fmtNum(measuredAngle == null ? null : (measuredAngle - (holding.center_angle_rad ?? 0)) * 180 / Math.PI, 2)}°</Descriptions.Item>
+            <Descriptions.Item label={tr("实测角理论保持力矩", "Theory at measured angle")}>{fmtNum(measuredTheory)} Nm</Descriptions.Item>
+            <Descriptions.Item label={tr("电机反馈力矩", "Drive feedback torque")}>{fmtNum(driveTorque)} Nm</Descriptions.Item>
+            <Descriptions.Item label={tr("力矩差（反馈 − 实测角理论值）", "Torque difference (feedback − measured-angle theory)")}>{fmtNum(driveTorque == null || measuredTheory == null ? null : driveTorque - measuredTheory)} Nm</Descriptions.Item>
+          </>}
+        </Descriptions>
+        {singlePointOutOfRange && <Alert type="warning" showIcon message={tr("目标位置超出电机指令范围，请调整目标角。", "The target is outside the drive's position range. Adjust the angle.")} />}
+        {singlePointOverloaded && <Alert type="warning" showIcon message={tr("目标角所需保持力矩超过电机测试上限，请调整目标角或负载。", "The target's holding torque exceeds the test limit. Adjust the angle or load.")} />}
+      </>}
+      <div className="el05-experiment-actions"><Button type="primary" size="large" disabled={!state?.online || locked || (usesCapturedReference && !referenceReadiness.canStart) || accuracyProblem || (singlePoint && (singlePointOutOfRange || singlePointOverloaded))} loading={working} onClick={() => void start()}>{singlePoint ? tr("发送单点位置并开始测试", "Send position & start test") : staticFriction ? tr("自然下垂后开始标定", "Start calibration from natural rest") : tr("一键开始测试", "Start experiment")}</Button><Button danger type="primary" size="large" disabled={!state?.attached} loading={stopping} onClick={() => void stop()}>{tr("停止测试和电机", "Stop experiment & motor")}</Button><Typography.Text type="secondary">{accuracyMode ? tr("完成 / 超温先回标定零点，再停机；急停、故障或通信中断立即停机。", "Completion / temperature limit returns to calibrated zero before stopping; emergency stop, faults or communication loss stop immediately.") : tr("自动准备模式并使能；结束后停机。", "Automatically prepares and enables the drive; stops at completion.")}</Typography.Text></div>
       <div className="el05-experiment-status"><Typography.Text>{accuracyStatusText ?? (status?.static_friction ? staticFrictionStatusText(status, zh) : status?.active ? tr("记录中", "Recording") : status?.reason ?? tr("尚未开始", "No run yet"))} · {(status?.elapsed_s ?? 0).toFixed(2)} {accuracyMode || accuracyStatus ? "s" : `/ ${plannedDuration} s`} · {status?.samples ?? 0} {tr("帧", "frames")}</Typography.Text>{status?.config && <Progress percent={Math.min(100, accuracyStatus ? 100 * accuracyStatus.holds.filter(h => h.completed).length / accuracyStatus.point_count : progress)} status={status.active ? "active" : "normal"} showInfo={false} size="small" />}</div>
       {status?.recording_interval_s != null && status.recording_interval_s > 0.002 && <Typography.Text type="secondary">{tr("长时记录最小间隔：", "Long-run minimum recording interval: ")}{(status.recording_interval_s * 1000).toFixed(1)} ms</Typography.Text>}
       {pollError && <Typography.Paragraph type="warning">{tr("数据读取：", "Data read: ")}{pollError}</Typography.Paragraph>}

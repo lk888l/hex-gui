@@ -27,7 +27,7 @@ function feedbackDirection(sample: El05TelemetrySample, data: El05ExperimentData
  * Commands, independently read mechVel, position derivatives, and wire bytes retain their values.
  */
 export function normalizeExperimentFeedbackVelocity(data: El05ExperimentData): { data: El05ExperimentData; changed: boolean } {
-  if (data.feedback_velocity_sign === 1 || !data.samples.length) return { data, changed: false };
+  if (data.protocol === "HexMeow" || data.feedback_velocity_sign === 1 || !data.samples.length) return { data, changed: false };
   const calibration = data.status.static_friction;
   const eventSamples = calibration
     ? [...(calibration.completed_directions ?? []), calibration].flatMap(pass => [pass.last_stationary_sample, pass.onset_sample, pass.confirmation_sample]).filter((sample): sample is El05TelemetrySample => sample != null)

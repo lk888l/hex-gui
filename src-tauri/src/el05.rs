@@ -15,6 +15,13 @@ use tokio::task::JoinHandle;
 pub mod experiment;
 #[path = "el05_gravity.rs"]
 pub mod gravity;
+#[path = "el05_hex_meow.rs"]
+mod hex_meow;
+#[path = "el05_hex_meow_session.rs"]
+mod hex_meow_session;
+#[cfg(test)]
+#[path = "el05_hex_meow_tests.rs"]
+mod hex_meow_tests;
 #[path = "el05_mit.rs"]
 mod mit;
 #[path = "el05_mit_extensions.rs"]
@@ -51,6 +58,7 @@ pub enum El05Protocol {
     Native,
     StandardMit,
     Rs05CanFd,
+    HexMeow,
 }
 
 impl El05Protocol {
@@ -59,13 +67,13 @@ impl El05Protocol {
     }
 
     fn uses_fast_control(self) -> bool {
-        matches!(self, Self::StandardMit | Self::Rs05CanFd)
+        matches!(self, Self::StandardMit | Self::Rs05CanFd | Self::HexMeow)
     }
 
     fn torque_max_nm(self) -> f64 {
         match self {
             Self::Rs05CanFd => 5.5,
-            Self::Native | Self::StandardMit => 6.0,
+            Self::Native | Self::StandardMit | Self::HexMeow => 6.0,
         }
     }
 }
@@ -174,6 +182,8 @@ pub struct El05Version {
 #[derive(Clone, Debug, Serialize)]
 pub struct El05State {
     pub protocol: El05Protocol,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torque_limit_nm: Option<f64>,
     pub manual_extensions: bool,
     /// Standard MIT replies use a configured host CAN ID, learned on attach.
     pub reply_id: Option<u16>,
@@ -225,9 +235,10 @@ impl El05State {
     fn with_protocol(host_id: u8, connected: bool, protocol: El05Protocol) -> Self {
         Self {
             protocol,
+            torque_limit_nm: None,
             manual_extensions: false,
             reply_id: None,
-            status_reliable: protocol.uses_native_frames(),
+            status_reliable: protocol != El05Protocol::StandardMit,
             connected,
             attached: false,
             host_id,
@@ -291,6 +302,7 @@ struct DeviceRecord {
 }
 struct Shared {
     view: El05State,
+    meow: hex_meow_session::MeowFeedback,
     devices: BTreeMap<u8, DeviceRecord>,
     last_seen: Option<Instant>,
     feedback_times: VecDeque<Instant>,
@@ -355,10 +367,12 @@ impl Shared {
                 .identity
                 .as_ref()
                 .map(|identity| identity.uid.clone()),
-            El05Protocol::StandardMit => self
-                .view
-                .motor_id
-                .map(|id| format!("standard-mit-selection-{}-{id}", self.selection_generation)),
+            El05Protocol::StandardMit | El05Protocol::HexMeow => self.view.motor_id.map(|id| {
+                format!(
+                    "{:?}-selection-{}-{id}",
+                    self.view.protocol, self.selection_generation
+                )
+            }),
         }
     }
 }
@@ -396,6 +410,9 @@ impl El05Session {
         if protocol.uses_native_frames() && host_id == 0xFE {
             bail!("RobStride host ID 254 is reserved for discovery replies");
         }
+        if protocol == El05Protocol::HexMeow && !(1..=127).contains(&host_id) {
+            bail!("CANopen host node ID must be within 1–127");
+        }
         if protocol == El05Protocol::Rs05CanFd {
             let link = bus.link_config().await.ok().flatten();
             if !bus.capabilities().fd || link.and_then(|c| c.fd_enabled) == Some(false) {
@@ -405,7 +422,7 @@ impl El05Session {
         let rx = bus
             .subscribe(match protocol {
                 El05Protocol::Native | El05Protocol::Rs05CanFd => CanFilter::pass_all_extended(),
-                El05Protocol::StandardMit => CanFilter::pass_all_standard(),
+                El05Protocol::StandardMit | El05Protocol::HexMeow => CanFilter::pass_all_standard(),
             })
             .await
             .map_err(|e| anyhow!("subscribe EL05: {e}"))?;
@@ -415,6 +432,7 @@ impl El05Session {
             manual_extensions: protocol == El05Protocol::StandardMit && manual_extensions,
             state: StdMutex::new(Shared {
                 view: El05State::with_protocol(host_id, true, protocol),
+                meow: Default::default(),
                 devices: BTreeMap::new(),
                 last_seen: None,
                 feedback_times: VecDeque::new(),
@@ -431,7 +449,8 @@ impl El05Session {
                 pending_identity: None,
                 pending_version: None,
                 // J3 addresses the RS05 that the operator selects explicitly.
-                scan_next: (protocol != El05Protocol::Rs05CanFd).then_some(0),
+                scan_next: matches!(protocol, El05Protocol::Native | El05Protocol::StandardMit)
+                    .then_some(0),
                 epoch: Instant::now(),
                 current_seen: None,
                 dictionary_velocity_seen: None,
@@ -509,7 +528,16 @@ impl El05Session {
                 rx_count: entry.count,
             })
             .collect();
-        view.faults = if view.protocol == El05Protocol::StandardMit {
+        view.faults = if view.protocol == El05Protocol::HexMeow {
+            if view.fault_bits == 0 {
+                vec![]
+            } else {
+                vec![format!(
+                    "Hex-Meow 0x4402={:#04X}, 0x453F={:#06X}",
+                    state.meow.mode_display, view.fault_code
+                )]
+            }
+        } else if view.protocol == El05Protocol::StandardMit {
             let mut faults = Vec::new();
             if view.fault_bits != 0 {
                 faults.push("MIT drive fault / 电机故障".into());
@@ -529,6 +557,10 @@ impl El05Session {
     pub async fn discover(&self) -> Result<()> {
         let _guard = self.inner.gate.lock().await;
         self.inner.check_running()?;
+        if self.inner.protocol == El05Protocol::HexMeow {
+            // CANopen discovery is passive. Only explicitly selected nodes receive configuration.
+            return Ok(());
+        }
         let mut s = self.inner.state.lock().unwrap();
         if self.inner.protocol == El05Protocol::StandardMit
             && (s.armed || s.safety_hold || s.experiment.status.active || s.gravity.status.active)
@@ -548,15 +580,24 @@ impl El05Session {
         if self.inner.protocol == El05Protocol::Rs05CanFd && motor_id > 0x7f {
             bail!("RS05 motor CAN ID must be within 0–127");
         }
+        if self.inner.protocol == El05Protocol::HexMeow
+            && (!(1..=127).contains(&motor_id) || motor_id == host_id)
+        {
+            bail!("select a CANopen motor node from 1–127, distinct from the host node");
+        }
         if self.inner.state.lock().unwrap().view.motor_id.is_some() {
             self.inner.stop_locked(false).await?;
+            if self.inner.protocol == El05Protocol::HexMeow {
+                self.inner.detach_meow().await?;
+            }
         }
         {
             let mut s = self.inner.state.lock().unwrap();
             let tx_count = s.view.tx_count;
             s.view = El05State::with_protocol(host_id, true, self.inner.protocol);
+            s.meow = Default::default();
             s.view.tx_count = tx_count;
-            s.view.attached = true;
+            s.view.attached = self.inner.protocol != El05Protocol::HexMeow;
             s.view.motor_id = Some(motor_id);
             s.last_seen = None;
             s.feedback_times.clear();
@@ -576,6 +617,10 @@ impl El05Session {
                 "motor selection changed; capture the gravity reference again",
             );
             s.client_seen = Instant::now();
+        }
+        if self.inner.protocol == El05Protocol::HexMeow {
+            self.inner.attach_meow(motor_id, host_id).await?;
+            return Ok(self.snapshot());
         }
         if let Err(error) = self.inner.stop_locked(false).await {
             // The previous selection already acknowledged Stop. If the new
@@ -622,6 +667,13 @@ impl El05Session {
     }
     async fn set_mode_locked(&self, mode: El05Mode) -> Result<El05State> {
         self.inner.selected()?;
+        if self.inner.protocol == El05Protocol::HexMeow {
+            if mode != El05Mode::Mit {
+                bail!("the Hex-Meow bench uses MIT control");
+            }
+            self.inner.stop_locked(false).await?;
+            return Ok(self.snapshot());
+        }
         if self.inner.protocol == El05Protocol::StandardMit {
             if mode != El05Mode::Mit && !self.inner.manual_extensions {
                 bail!("enable EL05 manual extensions to use position or velocity mode");
@@ -687,6 +739,9 @@ impl El05Session {
         let (id, host, mode) = self.inner.selected()?;
         {
             let s = self.inner.state.lock().unwrap();
+            if self.inner.protocol == El05Protocol::HexMeow && !s.meow_ready_to_start() {
+                bail!("Hex-Meow enable requires fresh TPDO1 motion and disabled TPDO2 status");
+            }
             if s.experiment.status.active {
                 bail!("stop the EL05 experiment before enabling");
             }
@@ -756,14 +811,24 @@ impl El05Session {
         self.inner.check_stop_request(stop_request_revision)?;
         let sequence = self.inner.state.lock().unwrap().feedback_sequence;
         let enabled = async {
-            let command = match self.inner.protocol {
-                El05Protocol::Native | El05Protocol::Rs05CanFd => self
-                    .inner
-                    .protocol
-                    .native_frame(3, u16::from(host), id, [0; 8])?,
-                El05Protocol::StandardMit => mit::enable_frame(id)?,
-            };
-            self.inner.send(command).await?;
+            match self.inner.protocol {
+                El05Protocol::Native | El05Protocol::Rs05CanFd => {
+                    self.inner
+                        .send(
+                            self.inner
+                                .protocol
+                                .native_frame(3, u16::from(host), id, [0; 8])?,
+                        )
+                        .await?
+                }
+                El05Protocol::StandardMit => self.inner.send(mit::enable_frame(id)?).await?,
+                El05Protocol::HexMeow => {
+                    self.inner
+                        .meow_drive()?
+                        .enable(self.inner.bus.as_ref())
+                        .await?
+                }
+            }
             self.inner.wait_status(sequence, 2, true).await
         }
         .await;
@@ -1007,6 +1072,7 @@ impl El05Session {
         let _guard = self.inner.gate.lock().await;
         let (id, host, mode) = self.inner.selected()?;
         let can_zero = match self.inner.protocol {
+            El05Protocol::HexMeow => bail!("capture a downward reference in the Hex-Meow bench"),
             El05Protocol::Native | El05Protocol::Rs05CanFd => {
                 matches!(mode, El05Mode::Mit | El05Mode::PositionCsp)
             }
@@ -1168,7 +1234,10 @@ impl El05Session {
         calibration: crate::arm_axis3::Axis3Calibration,
     ) -> Result<GravityReference> {
         calibration.validate()?;
-        if self.inner.protocol == El05Protocol::Native {
+        if !matches!(
+            self.inner.protocol,
+            El05Protocol::StandardMit | El05Protocol::Rs05CanFd
+        ) {
             bail!("axis-3 testing requires Standard MIT or RS05 CAN FD");
         }
         self.capture_reference(Some(calibration)).await
@@ -1210,7 +1279,15 @@ impl El05Session {
         &self,
         config: GravityCompensationConfig,
     ) -> Result<()> {
-        config.validate(self.inner.protocol.torque_max_nm())?;
+        let torque_limit = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .view
+            .torque_limit_nm
+            .unwrap_or_else(|| self.inner.protocol.torque_max_nm());
+        config.validate(torque_limit)?;
         let stop_request_revision = self.inner.state.lock().unwrap().stop_request_revision;
         let _start_guard = self.start_gate.lock().await;
         self.inner.check_stop_request(Some(stop_request_revision))?;
@@ -1284,6 +1361,11 @@ impl El05Session {
     }
 
     pub async fn start_experiment(&self, mut config: ExperimentConfig) -> Result<()> {
+        if config.kind == ExperimentKind::SinglePointHold
+            && self.inner.protocol != El05Protocol::HexMeow
+        {
+            bail!("single-point MIT position testing requires the Hex-Meow test workspace");
+        }
         config.validate()?;
         let stop_request_revision = self.inner.state.lock().unwrap().stop_request_revision;
         // Serialize starts independently of the CAN gate so Stop can interrupt
@@ -1346,12 +1428,28 @@ impl El05Session {
                     bail!("EL05 experiment preparation cancelled by Stop");
                 }
                 if s.receive_error.is_some()
+                    || (s.view.protocol == El05Protocol::HexMeow && !s.meow_ready_to_start())
                     || s.feedback_times
                         .back()
                         .is_none_or(|t| t.elapsed() > s.control_feedback_timeout())
                     || s.drive_faulted()
                 {
                     bail!("EL05 experiment requires fresh feedback and no faults");
+                }
+                if let Some(limit) = s.view.torque_limit_nm {
+                    let load = match config.kind {
+                        ExperimentKind::TorqueAccuracy => {
+                            config.torque_accuracy.as_ref().map(|a| a.end_nm)
+                        }
+                        ExperimentKind::TorqueRamp | ExperimentKind::StaticFriction => {
+                            Some(config.torque_nm.abs())
+                        }
+                        ExperimentKind::Impedance => Some(config.disturbance_torque_nm.abs()),
+                        _ => None,
+                    };
+                    if load.is_some_and(|load| load > limit) {
+                        bail!("experiment target exceeds the selected motor's {limit:.3} Nm limit");
+                    }
                 }
                 if config.max_temperature_c > 0.0
                     && s.view
@@ -1360,9 +1458,20 @@ impl El05Session {
                 {
                     bail!("EL05 temperature exceeds the experiment limit");
                 }
-                if config.kind == ExperimentKind::TorqueAccuracy {
-                    let zero = validate_torque_accuracy_reference(&s, &config)?;
+                if let Some(zero) = experiment_downward_reference(&s, &config)? {
                     config.pendulum.as_mut().unwrap().downward_zero_rad = zero;
+                }
+                if config.kind == ExperimentKind::SinglePointHold {
+                    let drive = s.meow.drive.ok_or_else(|| anyhow!("select the Hex-Meow motor first"))?;
+                    let p = config.pendulum.as_ref().unwrap();
+                    let holding_torque = experiment::torque_accuracy::gravity_peak(p) * config.center_angle_rad.sin();
+                    if holding_torque.abs() > drive.torque_limit_nm() {
+                        bail!("theoretical holding torque {holding_torque:.3} Nm exceeds the selected motor's {:.3} Nm limit", drive.torque_limit_nm());
+                    }
+                    // Check the relative and absolute Q8.24 bounds before enabling.
+                    drive.target(config.target(0.0).unwrap())?;
+                }
+                if config.kind == ExperimentKind::TorqueAccuracy {
                     config.duration_s = config
                         .torque_accuracy
                         .as_ref()
@@ -1386,10 +1495,9 @@ impl El05Session {
                 .as_ref()
                 .map(|identity| identity.uid.clone());
             config.origin_position_rad = s.view.unwrapped_position_rad.unwrap_or(0.0);
-            if config.kind == ExperimentKind::TorqueAccuracy {
-                validate_torque_accuracy_reference(&s, &config)?;
-            }
+            experiment_downward_reference(&s, &config)?;
             s.experiment.begin(config, id, uid);
+            s.experiment.torque_limit_nm = s.view.torque_limit_nm;
             let wrapped = s.view.position_rad.unwrap_or(0.0);
             let unwrapped = s.view.unwrapped_position_rad.unwrap_or(0.0);
             let velocity = s.view.velocity_rad_s.unwrap_or(0.0);
@@ -1435,10 +1543,11 @@ impl El05Session {
             .unwrap_or(-1.0);
         ExperimentData {
             protocol: self.inner.protocol,
-            feedback_velocity_bits: if self.inner.protocol == El05Protocol::StandardMit {
-                12
-            } else {
-                16
+            torque_limit_nm: s.experiment.torque_limit_nm,
+            feedback_velocity_bits: match self.inner.protocol {
+                El05Protocol::StandardMit => Some(12),
+                El05Protocol::HexMeow => None,
+                _ => Some(16),
             },
             feedback_velocity_sign: FEEDBACK_VELOCITY_SIGN,
             status: s.experiment.status.clone(),
@@ -1509,7 +1618,11 @@ impl El05Session {
         let _guard = self.inner.gate.lock().await;
         if self.inner.state.lock().unwrap().view.motor_id.is_some() {
             self.inner.stop_locked(false).await?;
-            self.inner.reporting_locked(false).await?;
+            if self.inner.protocol == El05Protocol::HexMeow {
+                self.inner.detach_meow().await?;
+            } else {
+                self.inner.reporting_locked(false).await?;
+            }
         }
         self.force_stop();
         Ok(())
@@ -1605,7 +1718,7 @@ impl Inner {
                     // clear_fault() discards the previous type-21 fault code.
                     let clean = match self.protocol {
                         El05Protocol::Native | El05Protocol::Rs05CanFd => s.view.fault_bits == 0,
-                        El05Protocol::StandardMit => !s.drive_faulted(),
+                        El05Protocol::StandardMit | El05Protocol::HexMeow => !s.drive_faulted(),
                     };
                     if !require_no_fault || clean {
                         return Ok(());
@@ -1639,7 +1752,21 @@ impl Inner {
             s.safety_hold = true;
             s.feedback_sequence
         };
-        let result = if self.protocol == El05Protocol::StandardMit {
+        let result = if self.protocol == El05Protocol::HexMeow {
+            let drive = self.meow_drive()?;
+            let mode = if clear {
+                drive.clear_fault(self.bus.as_ref()).await.map(|()| 0)
+            } else {
+                drive.disable(self.bus.as_ref()).await
+            };
+            mode.map(|mode| {
+                // 0x4402 has already confirmed Stop. The last periodic TPDO2
+                // can still describe manual motion when a bench run takes over.
+                let mut s = self.state.lock().unwrap();
+                s.meow.mode_display = mode;
+                s.view.status_code = u8::from(mode != 0);
+            })
+        } else if self.protocol == El05Protocol::StandardMit {
             // Some compatible drives have no useful status bits or configurable
             // watchdog. Require fresh replies and repeat Stop even after a failure.
             let mut result = Ok(());
@@ -1670,7 +1797,9 @@ impl Inner {
             s.view.enabled = false;
             s.safety_hold = false;
         } else {
-            s.view.last_error = Some(if self.protocol == El05Protocol::StandardMit {
+            s.view.last_error = Some(if self.protocol == El05Protocol::HexMeow {
+                "Hex-Meow disable was not confirmed; retry Stop".into()
+            } else if self.protocol == El05Protocol::StandardMit {
                 "MIT Stop did not receive fresh feedback; control suspended, retry Stop".into()
             } else {
                 "EL05 stop was not confirmed; polling suspended so the drive watchdog can expire"
@@ -1707,14 +1836,15 @@ impl Inner {
         }
         parameter_kind(index)?;
         let (id, host, _) = self.selected()?;
-        let (tx, rx) = oneshot::channel();
-        self.state.lock().unwrap().pending = Some((id, index, tx));
         let request = match self.protocol {
             El05Protocol::Native | El05Protocol::Rs05CanFd => {
                 self.protocol.read_frame(id, host, index)?
             }
             El05Protocol::StandardMit => mit::parameter_frame(id, index, None)?,
+            El05Protocol::HexMeow => bail!("EL05 parameters are unavailable on this CANopen motor"),
         };
+        let (tx, rx) = oneshot::channel();
+        self.state.lock().unwrap().pending = Some((id, index, tx));
         let result = self.send(request).await;
         if let Err(error) = result {
             self.state.lock().unwrap().pending = None;
@@ -1770,6 +1900,7 @@ impl Inner {
                 self.require_manual_extensions()?;
                 mit::parameter_frame(id, index, Some(value))?
             }
+            El05Protocol::HexMeow => bail!("EL05 parameters are unavailable on this CANopen motor"),
         };
         self.send(request).await
     }
@@ -1797,6 +1928,7 @@ impl Inner {
             }
         }
         let frames = match self.protocol {
+            El05Protocol::HexMeow => vec![self.meow_drive()?.target(target)?],
             El05Protocol::Native | El05Protocol::Rs05CanFd => {
                 target_frames(self.protocol, id, host, target, limits)?
             }
@@ -1829,19 +1961,29 @@ impl Inner {
     }
 }
 
-fn validate_torque_accuracy_reference(s: &Shared, config: &ExperimentConfig) -> Result<f64> {
-    let a = config
-        .torque_accuracy
-        .as_ref()
-        .ok_or_else(|| anyhow!("missing torque accuracy configuration"))?;
-    if s.view.protocol != El05Protocol::StandardMit {
-        bail!("torque accuracy testing is available in the Standard MIT app");
+fn experiment_downward_reference(s: &Shared, config: &ExperimentConfig) -> Result<Option<f64>> {
+    let reference_id = match config.kind {
+        ExperimentKind::SinglePointHold => config.reference_id.as_deref(),
+        ExperimentKind::TorqueAccuracy => {
+            if !matches!(
+                s.view.protocol,
+                El05Protocol::StandardMit | El05Protocol::HexMeow
+            ) {
+                bail!("torque accuracy testing requires a pendulum test workspace");
+            }
+            config
+                .torque_accuracy
+                .as_ref()
+                .map(|a| a.reference_id.as_str())
+        }
+        _ => return Ok(None),
     }
+    .ok_or_else(|| anyhow!("missing captured downward reference"))?;
     if s.standard_position_saturated() {
         bail!("{MIT_SATURATED_POSITION_MESSAGE}");
     }
     if !s.gravity.reference_matches(
-        &a.reference_id,
+        reference_id,
         s.view.motor_id.unwrap_or(0),
         s.gravity_binding().as_deref(),
     ) {
@@ -1849,11 +1991,13 @@ fn validate_torque_accuracy_reference(s: &Shared, config: &ExperimentConfig) -> 
     }
     let reference = s.gravity.status.reference.as_ref().unwrap();
     if reference.axis3.is_some() {
-        bail!(
-            "torque accuracy requires a pendulum downward reference, not an axis-3 URDF reference"
-        );
+        bail!("capture a pendulum downward reference for this test");
     }
     let zero = reference.position_rad;
+    if config.kind == ExperimentKind::SinglePointHold {
+        return Ok(Some(zero));
+    }
+    let a = config.torque_accuracy.as_ref().unwrap();
     let position = s
         .view
         .unwrapped_position_rad
@@ -1879,7 +2023,7 @@ fn validate_torque_accuracy_reference(s: &Shared, config: &ExperimentConfig) -> 
             bail!("accuracy sweep or zero return exceeds the MIT position range; reset position zero and recapture the downward reference");
         }
     }
-    Ok(zero)
+    Ok(Some(zero))
 }
 
 fn validate_gravity_reference(s: &Shared, config: &GravityCompensationConfig) -> Result<()> {
@@ -1917,6 +2061,7 @@ fn validate_gravity_capture(s: &Shared) -> Result<()> {
         bail!("{MIT_SATURATED_POSITION_MESSAGE}");
     }
     if s.receive_error.is_some()
+        || (s.view.protocol == El05Protocol::HexMeow && !s.meow_ready_to_start())
         || !s.mode_confirmed
         || s.feedback_times
             .back()
@@ -2010,11 +2155,28 @@ async fn service_loop(inner: Arc<Inner>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ticks: usize = 0;
     let mut last_stop_retry = Instant::now();
+    let mut last_host_heartbeat = Instant::now();
     while inner.running.load(Ordering::Acquire) {
         ticker.tick().await;
         let _guard = inner.gate.lock().await;
         if !inner.running.load(Ordering::Acquire) {
             break;
+        }
+        if inner.protocol == El05Protocol::HexMeow
+            && last_host_heartbeat.elapsed() >= Duration::from_millis(100)
+        {
+            let host = {
+                let s = inner.state.lock().unwrap();
+                (s.meow.drive.is_some() && !s.safety_hold).then_some(s.view.host_id)
+            };
+            if let Some(host) = host {
+                if let Ok(frame) = hex_meow::host_heartbeat(host) {
+                    if let Err(error) = inner.send(frame).await {
+                        inner.state.lock().unwrap().receive_error = Some(error.to_string());
+                    }
+                }
+            }
+            last_host_heartbeat = Instant::now();
         }
         let gravity_end = {
             let mut s = inner.state.lock().unwrap();
@@ -2096,14 +2258,13 @@ async fn service_loop(inner: Arc<Inner>) {
                     Some("drive left enabled state".to_string())
                 } else {
                     let temperature = s.view.temperature_c.unwrap_or(f64::NAN);
-                    let accuracy_problem = s
+                    let reference_error = s
                         .experiment
                         .status
                         .config
                         .as_ref()
-                        .filter(|c| c.kind == ExperimentKind::TorqueAccuracy)
-                        .and_then(|c| validate_torque_accuracy_reference(&s, c).err());
-                    if let Some(error) = accuracy_problem {
+                        .and_then(|c| experiment_downward_reference(&s, c).err());
+                    if let Some(error) = reference_error {
                         Some(error.to_string())
                     } else {
                         s.experiment.end_reason(temperature)
@@ -2231,6 +2392,7 @@ async fn service_loop(inner: Arc<Inner>) {
                     inner.protocol.native_frame(0, u16::from(host), id, [0; 8])
                 }
                 El05Protocol::StandardMit => mit::stop_frame(id),
+                El05Protocol::HexMeow => continue,
             };
             if let Ok(frame) = probe_frame {
                 if let Err(error) = inner.send(frame).await {
@@ -2250,6 +2412,9 @@ async fn receive_loop(inner: Arc<Inner>, mut rx: Box<dyn CanRx>) {
                 let message = format!("EL05 receive queue dropped {dropped} frames");
                 let mut s = inner.state.lock().unwrap();
                 s.view.last_error = Some(message.clone());
+                if s.armed && inner.protocol == El05Protocol::HexMeow {
+                    s.receive_error = Some(message.clone());
+                }
                 if s.experiment.status.active {
                     s.experiment.status.dropped_frames =
                         s.experiment.status.dropped_frames.saturating_add(dropped);
@@ -2277,6 +2442,7 @@ async fn receive_loop(inner: Arc<Inner>, mut rx: Box<dyn CanRx>) {
 
 fn observe_frame(inner: &Inner, frame: CanFrame) {
     let valid_kind = match inner.protocol {
+        El05Protocol::HexMeow => return hex_meow_session::observe(inner, frame),
         El05Protocol::StandardMit => return observe_standard_frame(inner, frame),
         El05Protocol::Native => frame.kind() == FrameKind::Data,
         El05Protocol::Rs05CanFd => frame.is_fd(),
@@ -2499,10 +2665,10 @@ fn record_motion_feedback(s: &mut Shared, now: Instant, id: u32, data: &[u8]) {
             .back()
             .is_some_and(|last| now.duration_since(*last) > MIT_CONTROL_FEEDBACK_TIMEOUT)
     {
-        let drive = if s.view.protocol == El05Protocol::Rs05CanFd {
-            "RS05"
-        } else {
-            "standard MIT"
+        let drive = match s.view.protocol {
+            El05Protocol::HexMeow => "Hex-Meow",
+            El05Protocol::Rs05CanFd => "RS05",
+            _ => "standard MIT",
         };
         s.receive_error = Some(format!(
             "{drive} control feedback gap exceeded 30 ms; motor stopped"
@@ -2524,9 +2690,13 @@ fn record_motion_feedback(s: &mut Shared, now: Instant, id: u32, data: &[u8]) {
     let position = s.view.position_rad.unwrap();
     let unwrapped = match (s.view.unwrapped_position_rad, s.position_window.back()) {
         (Some(previous), Some((_, _))) => {
-            // Difference modulo the documented 16-bit position span.
-            let old_wrapped = (previous + 12.57).rem_euclid(25.14) - 12.57;
-            previous + (position - old_wrapped + 12.57).rem_euclid(25.14) - 12.57
+            let limit = if s.view.protocol == El05Protocol::HexMeow {
+                128.0 * std::f64::consts::TAU // signed Q8.24 revolutions
+            } else {
+                12.57
+            };
+            let old_wrapped = (previous + limit).rem_euclid(2.0 * limit) - limit;
+            previous + (position - old_wrapped + limit).rem_euclid(2.0 * limit) - limit
         }
         _ => position,
     };
@@ -2615,7 +2785,7 @@ impl El05Protocol {
         match self {
             Self::Native => CanFrame::new_data(id, &payload),
             Self::Rs05CanFd => CanFrame::new_fd(id, &payload, true),
-            Self::StandardMit => bail!("standard MIT uses 11-bit frames"),
+            Self::StandardMit | Self::HexMeow => bail!("this protocol uses 11-bit frames"),
         }
         .map_err(|e| anyhow!("build RobStride frame: {e}"))
     }

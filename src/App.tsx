@@ -27,7 +27,8 @@ import { DamiaoMotorPanel } from "./components/DamiaoMotorPanel";
 import { RollerCanControlPanel } from "./components/RollerCanControlPanel";
 import { El05MotorPanel, MotorCanWorkspace } from "./components/El05MotorPanel";
 import { StandardMitMotorPanel } from "./components/StandardMitMotorPanel";
-import { el05Api, standardMitApi } from "./el05Api";
+import { HexMeowTestPanel } from "./components/HexMeowTestPanel";
+import { el05Api, meowTestApi, standardMitApi } from "./el05Api";
 import { UnitreeServoPanel } from "./components/UnitreeServoPanel";
 import { unitreeApi } from "./unitreeApi";
 import { TutorialModal, TUTORIALS } from "./components/Tutorial";
@@ -56,6 +57,7 @@ type Tool =
   | "rollercanControl"
   | "el05"
   | "standardMit"
+  | "hexMeowTest"
   | "armAxis3"
   | "unitreeServo";
 
@@ -170,6 +172,8 @@ export default function App() {
     try {
       if (tool === "el05") {
         await el05Api.disconnect();
+      } else if (tool === "hexMeowTest") {
+        await meowTestApi.disconnect();
       } else if (tool === "standardMit" || tool === "armAxis3") {
         await standardMitApi.disconnect();
       } else if (tool === "unitreeServo") {
@@ -246,6 +250,7 @@ export default function App() {
     rollercanControl: { title: t("toolRollerCanControl"), desc: t("toolRollerCanControlDesc") },
     el05: { title: t("toolEl05"), desc: t("toolEl05Desc") },
     standardMit: { title: t("toolStandardMit"), desc: t("toolStandardMitDesc") },
+    hexMeowTest: { title: t("toolHexMeowTest"), desc: t("toolHexMeowTestDesc") },
     armAxis3: { title: t("toolArmAxis3"), desc: t("toolArmAxis3Desc") },
     unitreeServo: { title: t("toolUnitreeServo"), desc: t("toolUnitreeServoDesc") },
   } satisfies Record<Tool, { title: string; desc: string }>;
@@ -274,6 +279,7 @@ export default function App() {
     tool !== "damiao" &&
     tool !== "rollercanControl" &&
     tool !== "el05" &&
+    tool !== "hexMeowTest" &&
     tool !== "standardMit" &&
     tool !== "armAxis3" &&
     tool !== "unitreeServo";
@@ -286,6 +292,7 @@ export default function App() {
     tool !== "canalyzer" &&
     tool !== "dfu" &&
     tool !== "el05" &&
+    tool !== "hexMeowTest" &&
     tool !== "standardMit" &&
     tool !== "armAxis3" &&
     tool !== "unitreeServo";
@@ -381,6 +388,8 @@ export default function App() {
             <El05MotorPanel />
           ) : tool === "standardMit" ? (
             <StandardMitMotorPanel />
+          ) : tool === "hexMeowTest" ? (
+            <HexMeowTestPanel />
           ) : tool === "armAxis3" ? (
             <MotorCanWorkspace protocol="StandardMit" api={standardMitApi} axis3 />
           ) : tool === "unitreeServo" ? (
@@ -683,6 +692,13 @@ function ToolPicker({ onPick }: { onPick: (t: Tool) => void }) {
                     tag={t("tagStandardMitProtocol")}
                     accent="blue"
                     onClick={() => onPick("standardMit")}
+                  />
+                  <ToolCard
+                    title={t("toolHexMeowTest")}
+                    desc={t("toolHexMeowTestDesc")}
+                    tag="Hex-Meow CANopen"
+                    accent="cyan"
+                    onClick={() => onPick("hexMeowTest")}
                   />
                   <ToolCard
                     title={t("toolArmAxis3")}

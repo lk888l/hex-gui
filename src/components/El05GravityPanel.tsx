@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Alert, Button, Card, Descriptions, InputNumber, Popconfirm, Space, Tag, Typography } from "antd";
-import { el05Api, type MotorWorkspaceApi, type El05GravityCompensationConfig, type El05State } from "../el05Api";
+import { el05Api, type MotorBenchApi, type El05GravityCompensationConfig, type El05State } from "../el05Api";
 import { pendulumModel } from "../el05Experiment";
 import { gravityReadiness, type GravityBlocker } from "../el05Gravity";
 
@@ -18,14 +18,14 @@ const DEFAULT_SETTINGS: Settings = {
 };
 
 export function El05GravityPanel({ state, zh, busy, stopping, run, stop, setZero, api = el05Api }: {
-  api?: MotorWorkspaceApi;
+  api?: MotorBenchApi;
   state: El05State | null;
   zh: boolean;
   busy: boolean;
   stopping: boolean;
   run: (operation: () => Promise<unknown>, success?: string) => Promise<void>;
   stop: () => Promise<void>;
-  setZero: () => Promise<void>;
+  setZero?: () => Promise<void>;
 }) {
   const tr = (cn: string, en: string) => zh ? cn : en;
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
@@ -39,7 +39,8 @@ export function El05GravityPanel({ state, zh, busy, stopping, run, stop, setZero
   const shown = active && status?.config ? status.config : settings;
   const model = pendulumModel(shown.mass_kg, shown.length_m, shown.arm_mass_kg);
   const peakTorque = model.gravityNm * shown.compensation_scale;
-  const insufficientTorque = peakTorque > shown.torque_limit_nm + 1e-9;
+  const torqueLimit = state?.torque_limit_nm ?? 6;
+  const insufficientTorque = peakTorque > shown.torque_limit_nm + 1e-9 || shown.torque_limit_nm > torqueLimit;
   const validModel = model.gravityNm > 0;
   const { fresh, position, positionSaturated, canCapture, canStart, captureBlocker, startBlocker } = gravityReadiness(state,
     { busy: busy || stopping, validModel, insufficientTorque });
@@ -96,7 +97,7 @@ export function El05GravityPanel({ state, zh, busy, stopping, run, stop, setZero
       {positionSaturated && <Alert type="warning" showIcon
         message={tr("位置反馈已到 ±12.57 rad 量程端点", "Position feedback has reached the ±12.57 rad endpoint")}
         description={tr("端点读数不能用于计算真实摆角。先停止电机并重置位置零点，然后重新记录竖直下垂参考；此操作会修改电机零位并使旧参考失效。", "The saturated reading cannot establish the pendulum angle. Stop and reset the position zero, then capture vertically down again. This changes the motor zero and invalidates the previous reference.")} />}
-      {state?.protocol === "StandardMit" && <Space style={{ margin: "12px 0" }} wrap>
+      {state?.protocol === "StandardMit" && setZero && <Space style={{ margin: "12px 0" }} wrap>
         <Popconfirm title={tr("停止电机并将当前位置设为零点？", "Stop the motor and set the current position to zero?")}
           description={tr("这会修改电机位置零位，并使旧下垂参考失效；完成后需要重新记录参考。", "This changes the motor position zero and invalidates the previous downward reference. Capture a new reference afterward.")}
           okText={tr("停止并置零", "Stop & reset zero")} cancelText={tr("取消", "Cancel")}
@@ -112,7 +113,7 @@ export function El05GravityPanel({ state, zh, busy, stopping, run, stop, setZero
         {field(tr("阻尼 (Nm·s/rad)", "Damping (Nm·s/rad)"), "damping_nm_s_rad", 0, 5, 0.01)}
       </div>
       <div className="el05-target__fields">
-        {field(tr("输出转矩上限 (Nm)", "Output torque limit (Nm)"), "torque_limit_nm", 0.01, 6, 0.1)}
+        {field(tr("输出转矩上限 (Nm)", "Output torque limit (Nm)"), "torque_limit_nm", 0.01, torqueLimit, 0.1)}
         {field(tr("超速停机阈值 (rad/s)", "Overspeed stop (rad/s)"), "max_velocity_rad_s", 0.1, 20, 0.1)}
         {field(tr("超温停机阈值 (°C)", "Temperature stop (°C)"), "max_temperature_c", 20, 100, 1)}
         {field(tr("重力补偿渐入时间 (s)", "Gravity ramp-in (s)"), "ramp_s", 0.1, 10, 0.1)}
@@ -158,7 +159,7 @@ export function El05GravityPanel({ state, zh, busy, stopping, run, stop, setZero
             <Reading label={tr("指令转矩", "Command torque")} value={active ? status.command_torque_nm : 0} unit="Nm" />
             <Reading label={tr("重力补偿分量", "Gravity component")} value={active ? status.gravity_torque_nm : predictedTorque} unit="Nm" />
             <Reading label={tr("阻尼分量", "Damping component")} value={active ? status.damping_torque_nm : 0} unit="Nm" />
-            <Reading label={tr("电机温度", "Motor temperature")} value={fresh ? state?.temperature_c : null} unit="°C" />
+            <Reading label={state?.protocol === "HexMeow" ? tr("电机与驱动最高温度", "Max. motor/drive temperature") : tr("电机温度", "Motor temperature")} value={fresh ? state?.temperature_c : null} unit="°C" />
           </div>
           <Descriptions size="small" column={1} className="el05-gravity-status">
             <Descriptions.Item label={tr("运行时间", "Elapsed")}>{(status?.elapsed_s ?? 0).toFixed(1)} s</Descriptions.Item>

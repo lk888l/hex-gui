@@ -147,3 +147,18 @@ test("import rejects invalid scan metadata and duplicate feedback does not infla
   assert.deepEqual(after.points.map(p => p.sample_count), before.points.map(p => p.sample_count));
   assert.equal(after.model, before.model);
 });
+
+test("HexMeow torque accuracy accepts CANopen running feedback and uses the recorded torque limit", () => {
+  const data = recording(() => 1);
+  data.protocol = "HexMeow";
+  delete data.feedback_velocity_bits;
+  data.torque_limit_nm = 5.25;
+  for (const sample of data.samples) sample.status_code = 2;
+  validateTorqueAccuracyRecording(data);
+  const analysis = analyzeExperiment(data).torque_accuracy!;
+  assert.ok(analysis.points.every(point => point.accepted));
+  for (const sample of data.samples) sample.torque_nm = 5.25;
+  assert.ok(analyzeExperiment(data).torque_accuracy!.points.every(point => !point.accepted));
+  data.torque_limit_nm = 4;
+  assert.throws(() => validateTorqueAccuracyRecording(data));
+});
