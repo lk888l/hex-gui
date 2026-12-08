@@ -385,9 +385,9 @@ bus with the right settings:
   parameter-read failures are shown explicitly, since older EL05 firmware may
   not implement every optional parameter in the current manual.
 
-- **Other → Arm Axis 3 · Zero Gravity** runs a single-axis test with either
-  Standard MIT or RobStride RS05 CAN FD. It bundles the operator's
-  `总装URDF` assembly, using its only revolute joint `Link1` as physical axis 3
+- **Other → Arm Axis 3 · Zero Gravity** runs a single-axis test with
+  Standard MIT, RobStride RS05 CAN FD or Hex-Meow CANopen motors. It bundles
+  the operator's `总装URDF` assembly, using its only revolute joint `Link1` as physical axis 3
   and including the fixed `Link2` / `Link3` masses. No controller or NAS access
   is needed at runtime. Choose the motor protocol before connecting.
   **Basic MIT** (default) and **EL05 manual extensions** use 11-bit Classic CAN
@@ -398,13 +398,20 @@ bus with the right settings:
   arbitration, 5 Mbps data and BRS. Configure SocketCAN timing and enable FD
   in the operating system. Enter the actual J3 motor CAN ID and, for the RS05,
   the host ID (default `0xFD`).
+  For a motor running the same firmware as **Hex-Meow Motor Test**, choose
+  **Hex-Meow · CANopen** and match the motor's CAN timing. Enter its CANopen node
+  ID (1–127) and a distinct host node ID (default `0x0A`). Selection checks
+  the firmware's object dictionary and accepts any manufacturer ID. The drive's
+  reported peak torque and configured torque limit determine the available
+  range, capped at 6 Nm as in the motor test.
   Use the 3D preview to align the supported, stopped assembly with a known URDF
   pose (default 0°), choose encoder direction and **Capture reference**. The
   backend binds that measured encoder position and URDF angle to this motor
   session. For the RS05 the backend also verifies the drive's MCU UID.
-  Optional **Zero encoder** uses the selected drive's zero command and checks
-  its position readback. Capture a new reference after zeroing, switching
-  protocols or motors, reconnecting, or a feedback gap.
+  Standard MIT and RS05 also offer **Zero encoder**, which sends
+  the drive's zero command and checks its position readback. Capture a new
+  reference after zeroing, switching protocols or motors, reconnecting, or a
+  feedback gap.
 
   For a suspended test weight, enter its mass in kg and the vertical distance
   from the hook to the weight's center in mm. A cord tied at the fingertip

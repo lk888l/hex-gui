@@ -572,6 +572,9 @@ impl El05Session {
     }
     pub async fn attach(&self, motor_id: u8) -> Result<El05State> {
         let _guard = self.inner.gate.lock().await;
+        self.attach_locked(motor_id).await
+    }
+    async fn attach_locked(&self, motor_id: u8) -> Result<El05State> {
         self.inner.check_running()?;
         let host_id = self.inner.state.lock().unwrap().view.host_id;
         if self.inner.protocol.uses_native_frames() {
@@ -1072,7 +1075,7 @@ impl El05Session {
         let _guard = self.inner.gate.lock().await;
         let (id, host, mode) = self.inner.selected()?;
         let can_zero = match self.inner.protocol {
-            El05Protocol::HexMeow => bail!("capture a downward reference in the Hex-Meow bench"),
+            El05Protocol::HexMeow => bail!("capture an encoder reference for the Hex-Meow motor"),
             El05Protocol::Native | El05Protocol::Rs05CanFd => {
                 matches!(mode, El05Mode::Mit | El05Mode::PositionCsp)
             }
@@ -1236,9 +1239,9 @@ impl El05Session {
         calibration.validate()?;
         if !matches!(
             self.inner.protocol,
-            El05Protocol::StandardMit | El05Protocol::Rs05CanFd
+            El05Protocol::StandardMit | El05Protocol::Rs05CanFd | El05Protocol::HexMeow
         ) {
-            bail!("axis-3 testing requires Standard MIT or RS05 CAN FD");
+            bail!("axis-3 testing requires Standard MIT, RS05 CAN FD or Hex-Meow");
         }
         self.capture_reference(Some(calibration)).await
     }

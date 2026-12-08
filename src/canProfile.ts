@@ -1,5 +1,7 @@
 import type { ConnectionInfo, MotorInfo } from "./types.ts";
 
+export const RESERVED_NODE_IDS = new Set([100, 101, 127]);
+
 export const STANDARD_DATA_BITRATES = [
   1_000_000,
   2_000_000,
@@ -8,6 +10,11 @@ export const STANDARD_DATA_BITRATES = [
 ] as const;
 
 export type StandardDataBitrate = (typeof STANDARD_DATA_BITRATES)[number];
+
+export const MEOW_TEST_BITRATE_OPTIONS = [
+  { value: 0, label: "Classic CAN · 1 Mbps" },
+  ...STANDARD_DATA_BITRATES.map(value => ({ value, label: `CAN FD · 1 / ${value / 1_000_000} Mbps` })),
+];
 
 export type HostProfileIssueCode =
   | "inspection_failed"

@@ -441,7 +441,7 @@ const STRINGS = {
   },
   toolArmAxis3: { en: "Arm Axis 3 · Zero Gravity", zh: "机械臂第 3 轴 · 零重力测试" },
   toolArmAxis3Desc: { en: "URDF gravity compensation for axis 3 and a suspended weight, with pose reference and live feedback.", zh: "基于总装 URDF 的 J3 悬吊砝码重力补偿，支持姿态参考和实时反馈。" },
-  tagAxis3Protocol: { en: "Standard MIT / RS05 CAN FD", zh: "标准 MIT / RS05 CAN FD" },
+  tagAxis3Protocol: { en: "Standard MIT / RS05 CAN FD / Hex-Meow CANopen", zh: "标准 MIT / RS05 CAN FD / Hex-Meow CANopen" },
   toolStandardMitDesc: {
     en: "Independent 11-bit MIT control, live charts, pendulum tests, gravity support and optional EL05 manual settings.",
     zh: "独立的 11 位 MIT 控制，支持实时曲线、摆锤测试、重力补偿及可选的 EL05 手册扩展设置。",

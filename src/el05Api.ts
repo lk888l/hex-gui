@@ -270,6 +270,10 @@ function benchApi(prefix: "el05" | "mit" | "meow_test") {
 export type MotorBenchApi = ReturnType<typeof benchApi>;
 export const meowTestApi = {
   ...benchApi("meow_test"),
+  readPosition: (motorId: number) => invoke<number>("meow_test_read_position", { motorId }),
+  setPosition: (motorId: number, positionRev: number) => invoke<void>("meow_test_set_position", { motorId, positionRev }),
+  readNodeId: (motorId: number) => invoke<number>("meow_test_read_node_id", { motorId }),
+  saveNodeId: (motorId: number, newId: number) => invoke<void>("meow_test_save_node_id", { motorId, newId }),
   clearFault: () => invoke<void>("meow_test_clear_fault"),
   connect: (iface: string, hostId: number, dataBitrate: number) =>
     invoke<El05State>("meow_test_connect", { iface, hostId, dataBitrate }),
@@ -277,8 +281,8 @@ export const meowTestApi = {
 function motorApi(prefix: "el05" | "mit") {
   return {
     ...benchApi(prefix),
-    connect: (iface: string, hostId: number, manualExtensions = false, protocol?: "StandardMit" | "Rs05CanFd") =>
-      invoke<El05State>(`${prefix}_connect`, { iface, hostId, manualExtensions, protocol }),
+    connect: (iface: string, hostId: number, manualExtensions = false, protocol?: Exclude<El05Protocol, "Native">, dataBitrate?: number) =>
+      invoke<El05State>(`${prefix}_connect`, { iface, hostId, manualExtensions, protocol, dataBitrate }),
     setMode: (mode: El05Mode) => invoke<El05State>(`${prefix}_set_mode`, { mode }),
     clearFault: () => invoke<void>(`${prefix}_clear_fault`),
     setZero: () => invoke<void>(`${prefix}_set_zero`),

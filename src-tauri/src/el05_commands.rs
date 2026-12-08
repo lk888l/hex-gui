@@ -12,6 +12,15 @@ use crate::el05::{
 use crate::state::AppState;
 
 type CmdResult<T> = Result<T, String>;
+type SessionSlot = tokio::sync::Mutex<Option<Arc<El05Session>>>;
+
+pub(crate) enum MotorProfile {
+    El05,
+    StandardMit,
+    Axis3Rs05,
+    Axis3HexMeow,
+    MeowTest,
+}
 
 #[tauri::command]
 pub async fn el05_start_experiment(
@@ -93,22 +102,11 @@ pub async fn el05_connect(
         &can_gate,
         iface,
         host_id,
-        El05Protocol::Native,
+        MotorProfile::El05,
         false,
         None,
     )
     .await
-}
-
-pub(crate) fn workspace_slot(
-    state: &AppState,
-    protocol: El05Protocol,
-) -> &tokio::sync::Mutex<Option<Arc<El05Session>>> {
-    match protocol {
-        El05Protocol::Native => &state.el05,
-        El05Protocol::StandardMit | El05Protocol::Rs05CanFd => &state.standard_mit,
-        El05Protocol::HexMeow => &state.meow_test,
-    }
 }
 
 pub(crate) async fn connect_workspace(
@@ -116,7 +114,7 @@ pub(crate) async fn connect_workspace(
     can_gate: &CanTransportGate,
     iface: String,
     host_id: u8,
-    protocol: El05Protocol,
+    profile: MotorProfile,
     manual_extensions: bool,
     data_bitrate: Option<u32>,
 ) -> CmdResult<El05State> {
@@ -124,16 +122,48 @@ pub(crate) async fn connect_workspace(
     if state.shutdown_requested.load(Ordering::Acquire) {
         return Err("Application is shutting down".into());
     }
-    let mut guard = workspace_slot(state, protocol).lock().await;
+    let (slot, owner, protocol) = match profile {
+        MotorProfile::El05 => (&state.el05, CanOwner::El05, El05Protocol::Native),
+        MotorProfile::StandardMit => (
+            &state.standard_mit,
+            CanOwner::StandardMit,
+            El05Protocol::StandardMit,
+        ),
+        MotorProfile::Axis3Rs05 => (
+            &state.standard_mit,
+            CanOwner::Axis3Rs05,
+            El05Protocol::Rs05CanFd,
+        ),
+        MotorProfile::Axis3HexMeow => (
+            &state.standard_mit,
+            CanOwner::Axis3HexMeow,
+            El05Protocol::HexMeow,
+        ),
+        MotorProfile::MeowTest => (&state.meow_test, CanOwner::MeowTest, El05Protocol::HexMeow),
+    };
+    let data_bitrate = match protocol {
+        El05Protocol::HexMeow => {
+            if !(1..=127).contains(&host_id) {
+                return Err("The CANopen host node ID must be in 1–127".into());
+            }
+            match data_bitrate.unwrap_or(5_000_000) {
+                0 => None,
+                rate @ (1_000_000 | 2_000_000 | 4_000_000 | 5_000_000) => Some(rate),
+                _ => {
+                    return Err(
+                        "Select classic CAN or a supported FD data rate (1, 2, 4, 5 Mbps)".into(),
+                    )
+                }
+            }
+        }
+        El05Protocol::Rs05CanFd => Some(crate::el05::RS05_DATA_BITRATE),
+        El05Protocol::Native | El05Protocol::StandardMit => None,
+    };
+    let mut guard = slot.lock().await;
     if guard.is_some() {
         return Err("Motor workspace is already connected".into());
     }
-    let permit = can_gate.try_acquire(match protocol {
-        El05Protocol::Native => CanOwner::El05,
-        El05Protocol::StandardMit => CanOwner::StandardMit,
-        El05Protocol::Rs05CanFd => CanOwner::Axis3Rs05,
-        El05Protocol::HexMeow => CanOwner::MeowTest,
-    })?;
+    let permit = can_gate.try_acquire(owner)?;
     // Mark before opening: native close must wait for this lifecycle lock.
     let was_active = state.extension_runtime_active.swap(true, Ordering::AcqRel);
     let app = async {
@@ -176,9 +206,9 @@ pub(crate) async fn connect_workspace(
 /// Retain the session on a failed manual stop so the operator can retry.
 /// On native close, always terminate its workers after the bounded stop.
 pub(crate) async fn stop_session(state: &AppState, force: bool) -> CmdResult<()> {
-    let native = stop_workspace(state, El05Protocol::Native, force).await;
-    let mit = stop_workspace(state, El05Protocol::StandardMit, force).await;
-    let meow = stop_workspace(state, El05Protocol::HexMeow, force).await;
+    let native = stop_workspace(&state.el05, force).await;
+    let mit = stop_workspace(&state.standard_mit, force).await;
+    let meow = stop_workspace(&state.meow_test, force).await;
     let mut errors = Vec::new();
     if let Err(error) = native {
         errors.push(format!("EL05: {error}"));
@@ -196,12 +226,8 @@ pub(crate) async fn stop_session(state: &AppState, force: bool) -> CmdResult<()>
     }
 }
 
-pub(crate) async fn stop_workspace(
-    state: &AppState,
-    protocol: El05Protocol,
-    force: bool,
-) -> CmdResult<()> {
-    let mut guard = workspace_slot(state, protocol).lock().await;
+async fn stop_workspace(slot: &SessionSlot, force: bool) -> CmdResult<()> {
+    let mut guard = slot.lock().await;
     let Some(app) = guard.as_ref() else {
         return Ok(());
     };
@@ -217,16 +243,13 @@ pub(crate) async fn stop_workspace(
 
 #[tauri::command]
 pub async fn el05_disconnect(state: State<'_, AppState>) -> CmdResult<()> {
-    disconnect_workspace(&state, El05Protocol::Native).await
+    disconnect_workspace(&state, &state.el05).await
 }
 
-pub(crate) async fn disconnect_workspace(
-    state: &AppState,
-    protocol: El05Protocol,
-) -> CmdResult<()> {
+pub(crate) async fn disconnect_workspace(state: &AppState, slot: &SessionSlot) -> CmdResult<()> {
     let _lifecycle = state.extension_op.lock().await;
-    let had_session = workspace_slot(state, protocol).lock().await.is_some();
-    stop_workspace(state, protocol, false).await?;
+    let had_session = slot.lock().await.is_some();
+    stop_workspace(slot, false).await?;
     if had_session {
         // CAN ownership is exclusive, but the independent USB serial servo
         // may still need the native close cleanup path.

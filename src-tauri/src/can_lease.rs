@@ -21,6 +21,7 @@ pub enum CanOwner {
     StandardMit,
     MeowTest,
     Axis3Rs05,
+    Axis3HexMeow,
     DfuDiscovery,
     DfuUpdate,
 }
@@ -34,6 +35,7 @@ impl fmt::Display for CanOwner {
             Self::StandardMit => "Standard MIT Motor Control",
             Self::MeowTest => "Hex-Meow Motor Test",
             Self::Axis3Rs05 => "Arm Axis 3 · RS05 CAN FD",
+            Self::Axis3HexMeow => "Arm Axis 3 · Hex-Meow",
             Self::DfuDiscovery => "CAN firmware discovery",
             Self::DfuUpdate => "CAN firmware update",
         })

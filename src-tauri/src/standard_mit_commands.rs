@@ -1,4 +1,4 @@
-//! IPC for the Standard MIT and Arm Axis 3 workspaces, including RS05 CAN FD.
+//! IPC for the Standard MIT and Arm Axis 3 workspaces.
 use std::sync::{atomic::Ordering, Arc};
 use tauri::State;
 
@@ -9,7 +9,7 @@ use crate::el05::{
     El05Device, El05Identity, El05Mode, El05ParameterValue, El05Protocol, El05Session, El05State,
     El05Target,
 };
-use crate::el05_commands::{connect_workspace, disconnect_workspace};
+use crate::el05_commands::{connect_workspace, disconnect_workspace, MotorProfile};
 use crate::state::AppState;
 
 type CmdResult<T> = Result<T, String>;
@@ -37,29 +37,31 @@ pub async fn mit_connect(
     host_id: u8,
     manual_extensions: bool,
     protocol: Option<El05Protocol>,
+    data_bitrate: Option<u32>,
 ) -> CmdResult<El05State> {
-    let protocol = protocol.unwrap_or(El05Protocol::StandardMit);
-    if !matches!(
-        protocol,
-        El05Protocol::StandardMit | El05Protocol::Rs05CanFd
-    ) {
-        return Err("Select Standard MIT or RS05 CAN FD for this workspace".into());
-    }
+    let profile = match protocol.unwrap_or(El05Protocol::StandardMit) {
+        El05Protocol::StandardMit => MotorProfile::StandardMit,
+        El05Protocol::Rs05CanFd => MotorProfile::Axis3Rs05,
+        El05Protocol::HexMeow => MotorProfile::Axis3HexMeow,
+        El05Protocol::Native => {
+            return Err("Select Standard MIT, RS05 CAN FD or Hex-Meow for this workspace".into())
+        }
+    };
     connect_workspace(
         &state,
         &can_gate,
         iface,
         host_id,
-        protocol,
+        profile,
         manual_extensions,
-        (protocol == El05Protocol::Rs05CanFd).then_some(crate::el05::RS05_DATA_BITRATE),
+        data_bitrate,
     )
     .await
 }
 
 #[tauri::command]
 pub async fn mit_disconnect(state: State<'_, AppState>) -> CmdResult<()> {
-    disconnect_workspace(&state, El05Protocol::StandardMit).await
+    disconnect_workspace(&state, &state.standard_mit).await
 }
 
 #[tauri::command]

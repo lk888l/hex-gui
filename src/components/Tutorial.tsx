@@ -446,15 +446,15 @@ export const TUTORIALS: Record<string, Slide[]> = {
     {
       title: { en: "1 · Mount and connect", zh: "1 · 固定总成并连接" },
       body: {
-        en: "Fix the base. Link1 represents axis 3 and carries the fixed Link2 and Link3 masses. Before connecting, choose Basic MIT or EL05 manual extensions for 1 Mbps Classic CAN, or RS05 CAN FD for 29-bit motion control at 1 Mbps arbitration and 5 Mbps data. Enter the actual J3 motor ID. Use joint-output rad/Nm and set gravity in the base frame for a tilted mount.",
-        zh: "固定底座。Link1 是第 3 轴，补偿计入随动的 Link2、Link3。连接前选择电机协议。基础 MIT 和 EL05 手册扩展使用 1 Mbps Classic CAN。RS05 CAN FD 使用 29 位运控帧，接口按仲裁段 1 Mbps、数据段 5 Mbps 配置。填写 J3 电机的实际 CAN ID，角度和转矩以关节输出端 rad/Nm 为准。斜装时填写底座坐标系中的重力向量。",
+        en: "Fix the base. Link1 represents axis 3 and carries the fixed Link2 and Link3 masses. Before connecting, choose Basic MIT or EL05 manual extensions for 1 Mbps Classic CAN, or RS05 CAN FD for 29-bit motion control at 1 Mbps arbitration and 5 Mbps data. For the firmware used by Hex-Meow Motor Test, choose Hex-Meow CANopen and match the drive’s CAN timing. Enter the actual J3 motor ID. Hex-Meow uses node IDs 1–127 and a separate host node ID (default 0x0A). Use joint-output rad/Nm and set gravity in the base frame for a tilted mount.",
+        zh: "固定底座。Link1 是第 3 轴，补偿计入随动的 Link2、Link3。连接前选择电机协议。基础 MIT 和 EL05 手册扩展使用 1 Mbps Classic CAN。RS05 CAN FD 使用 29 位运控帧，接口按仲裁段 1 Mbps、数据段 5 Mbps 配置。使用 Hex-Meow Motor Test 同款固件时，选择 Hex-Meow CANopen 和与电机一致的总线速率。填写 J3 电机的实际 CAN ID。Hex-Meow 电机节点号为 1–127，须与主机节点号（默认 0x0A）不同。角度和转矩以关节输出端 rad/Nm 为准。斜装时填写底座坐标系中的重力向量。",
       },
     },
     {
       title: { en: "2 · Capture the pose reference", zh: "2 · 记录姿态参考" },
       body: {
-        en: "Use the offline 3D preview to find the URDF reference pose. Support the assembly, stop the motor and align it to the entered angle (default 0°). Capture the reference while stationary. Check the model follows a gentle manual movement; reverse direction and recapture if necessary. Encoder zeroing is optional and invalidates the reference. After a reconnect, selection change or feedback gap, capture again.",
-        zh: "先用离线三维预览查看 URDF 参考姿态。托住机构、停止电机，并摆到所填写的角度（默认 0°），静止后记录参考。手动轻推确认模型与实物同向，必要时反转方向并重新记录。编码器清零为可选操作，清零后参考失效；重连、切换电机或反馈中断后也需重新记录。",
+        en: "Use the offline 3D preview to find the URDF reference pose. Support the assembly, stop the motor and align it to the entered angle (default 0°). Capture the reference while stationary. Check that the model follows a gentle manual movement. Reverse direction and recapture if necessary. Standard MIT and RS05 also offer encoder zeroing. Capture a new reference after zeroing, reconnecting, changing motors or a feedback gap.",
+        zh: "先用离线三维预览查看 URDF 参考姿态。托住机构、停止电机，并摆到所填写的角度（默认 0°），静止后记录参考。手动轻推确认模型与实物同向，必要时反转方向并重新记录。标准 MIT 和 RS05 还支持编码器清零。清零、重连、切换电机或反馈中断后均需重新记录参考。",
       },
     },
     {

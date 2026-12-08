@@ -23,6 +23,8 @@ impl VendorlessBus {
     fn new() -> Arc<Self> {
         let dictionary = BTreeMap::from([
             ((0x1016, 1), 0u32.to_le_bytes().to_vec()),
+            ((0x1010, 4), 1u32.to_le_bytes().to_vec()),
+            ((0x2001, 1), vec![NODE]),
             ((0x2001, 3), 5_000_000u32.to_le_bytes().to_vec()),
             ((0x2001, 4), vec![1]),
             ((0x4103, 1), vec![0]),
@@ -113,11 +115,20 @@ impl VendorlessBus {
             assert!(matches!(data[0], 0x23 | 0x2b | 0x2f));
             assert!(
                 matches!(index, 0x1016 | 0x1017 | 0x1400..=0x1401 | 0x1600..=0x1601
-                | 0x1800..=0x1801 | 0x1a00..=0x1a01 | 0x4102..=0x4103 | 0x4401 | 0x4572),
+                | 0x1800..=0x1801 | 0x1a00..=0x1a01 | 0x3001 | 0x4102..=0x4103 | 0x4401 | 0x4572)
+                    || matches!((index, subindex), (0x1010, 4) | (0x2001, 1)),
                 "unexpected write to 0x{index:04x}:{subindex}"
             );
             let len = 4 - usize::from((data[0] >> 2) & 3);
             dictionary.insert((index, subindex), data[4..4 + len].to_vec());
+            if (index, subindex) == (0x3001, 2) {
+                assert_eq!(&data[4..], b"pres");
+                assert_eq!(self.mode.load(Ordering::Acquire), 0);
+                let preset =
+                    f32::from_le_bytes(dictionary[&(0x3001, 1)].as_slice().try_into().unwrap());
+                let raw = (preset * (1 << 24) as f32) as i32;
+                dictionary.insert((0x4564, 0), raw.to_le_bytes().to_vec());
+            }
             if index == 0x4401 && subindex == 0 {
                 if data[4] == 0xff {
                     self.mode.store(0, Ordering::Release);
@@ -223,6 +234,45 @@ async fn wait_for(app: &El05Session, predicate: impl Fn(&El05State) -> bool) {
 }
 
 #[tokio::test]
+async fn node_id_is_verified_and_saved_in_preoperational_without_switching_the_live_address() {
+    let (bus, app) = connected().await;
+    app.attach(NODE).await.unwrap();
+    assert_eq!(app.meow_read_node_id(NODE).await.unwrap(), NODE);
+    for bad in [0, 100, 101, 127, 128, HOST] {
+        assert!(app.meow_save_node_id(NODE, bad).await.is_err());
+    }
+    bus.emit(CanFrame::new_data(0x703u16, &[127]).unwrap());
+    wait_for(&app, |s| s.devices.iter().any(|node| node.motor_id == 3)).await;
+    assert!(app.meow_save_node_id(NODE, 3).await.is_err());
+    assert!(app.meow_save_node_id(2, 2).await.is_err());
+    assert_eq!(app.meow_read_node_id(NODE).await.unwrap(), NODE);
+    app.meow_save_node_id(NODE, 2).await.unwrap();
+    assert!(app.snapshot().motor_id.is_none());
+    assert!(app.enable().await.is_err());
+    assert_eq!(bus.nmt.load(Ordering::Acquire), 127);
+    let settings_traffic: Vec<_> = bus
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame.id() == CanId::Standard(0x601))
+        .map(|frame| frame.data().to_vec())
+        .filter(|data| {
+            matches!(
+                (u16::from_le_bytes([data[1], data[2]]), data[3]),
+                (0x2001, 1) | (0x1010, 4)
+            )
+        })
+        .collect();
+    assert!(settings_traffic.ends_with(&[
+        vec![0x2f, 1, 0x20, 1, 2, 0, 0, 0],
+        vec![0x40, 1, 0x20, 1, 0, 0, 0, 0],
+        vec![0x23, 0x10, 0x10, 4, b's', b'a', b'v', b'e'],
+    ]));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn vendorless_drive_can_record_and_run_a_sweep_in_joint_units() {
     let (bus, app) = connected().await;
     app.attach(NODE).await.unwrap();
@@ -303,6 +353,72 @@ async fn vendorless_drive_can_record_and_run_a_sweep_in_joint_units() {
 }
 
 #[tokio::test]
+async fn vendorless_axis3_runs_urdf_compensation_with_the_selected_motor_limit() {
+    let (bus, app) = connected().await;
+    bus.dictionary
+        .lock()
+        .unwrap()
+        .insert((0x4572, 0), 500u16.to_le_bytes().to_vec());
+    let selected = app.attach(NODE).await.unwrap();
+    assert!(selected.attached && selected.identity.is_none());
+    assert_eq!(selected.torque_limit_nm, Some(3.));
+
+    let joint_angle_rad = 0.3;
+    let reference = app
+        .capture_axis3_reference(crate::arm_axis3::Axis3Calibration {
+            joint_angle_rad,
+            encoder_direction: -1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(reference.motor_id, NODE);
+    assert!((reference.position_rad - TAU / 4.).abs() < 1e-6);
+    let assembly = crate::arm_axis3::Axis3GravityConfig::default();
+    let [a, b] = assembly.coefficients().unwrap();
+    let expected_nm = -(a * joint_angle_rad.sin() + b * joint_angle_rad.cos());
+    let mut config = GravityCompensationConfig {
+        axis3: Some(assembly),
+        reference_id: reference.id,
+        mass_kg: 0.,
+        length_m: 0.18,
+        arm_mass_kg: 0.,
+        compensation_scale: 1.,
+        damping_nm_s_rad: 0.1,
+        torque_limit_nm: 3.1,
+        max_velocity_rad_s: 0.,
+        max_temperature_c: 60.,
+        ramp_s: 0.1,
+    };
+    assert!(app
+        .start_gravity_compensation(config.clone())
+        .await
+        .is_err());
+    assert_eq!(bus.mode.load(Ordering::Acquire), 0);
+
+    config.torque_limit_nm = 3.;
+    app.start_gravity_compensation(config).await.unwrap();
+    wait_for(&app, |s| {
+        s.gravity_compensation.active
+            && (s.gravity_compensation.command_torque_nm - expected_nm).abs() < 1e-6
+    })
+    .await;
+    assert_eq!(bus.mode.load(Ordering::Acquire), 4);
+    app.stop_gravity_compensation().await.unwrap();
+    assert_eq!(bus.mode.load(Ordering::Acquire), 0);
+    assert!(!app.snapshot().gravity_compensation.active);
+    // Compressed RPDO1 packs torque in the low 12 bits over the configured ±3 Nm.
+    assert!(bus.sent.lock().unwrap().iter().any(|frame| {
+        if frame.id() != CanId::Standard(0x201) {
+            return false;
+        }
+        let encoded = u16::from_le_bytes([frame.data()[0], frame.data()[1]]) & 0xfff;
+        let torque_nm = -3. + f64::from(encoded) * 6. / 4095.;
+        (torque_nm - expected_nm).abs() <= 6. / 4095.
+    }));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_motion_stops_the_selected_drive_even_while_status_is_fresh() {
     let (bus, app) = connected().await;
     app.attach(NODE).await.unwrap();
@@ -330,6 +446,30 @@ async fn stale_status_stops_a_drive_with_continuing_motion_feedback() {
 }
 
 #[tokio::test]
+async fn position_preset_uses_absolute_revolutions_and_refreshes_the_selection() {
+    let (bus, app) = connected().await;
+    assert!(app.meow_set_position(NODE, 0.0).await.is_err());
+    app.attach(NODE).await.unwrap();
+    assert_eq!(app.meow_read_position(NODE).await.unwrap(), 0.25);
+    for invalid in [f64::NAN, -0.51, 0.51] {
+        assert!(app.meow_set_position(NODE, invalid).await.is_err());
+    }
+    assert!(app.meow_set_position(NODE + 1, 0.0).await.is_err());
+    app.enable().await.unwrap();
+    assert!(app.meow_set_position(NODE, 0.0).await.is_err());
+    app.stop().await.unwrap();
+    assert!(!bus.dictionary.lock().unwrap().contains_key(&(0x3001, 1)));
+
+    app.meow_set_position(NODE, -0.125).await.unwrap();
+    assert_eq!(app.meow_read_position(NODE).await.unwrap(), -0.125);
+    let state = app.snapshot();
+    assert!(state.attached && !state.enabled && !state.streaming);
+    // The fixture's TPDO position is 0.5 rev, now relative to the new origin.
+    assert!((state.position_rad.unwrap() - 0.625 * TAU).abs() < 1e-6);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn attach_preserves_latched_fault_until_operator_clears_it() {
     let (bus, app) = connected().await;
     bus.mode.store(0xaf, Ordering::Release);
@@ -338,6 +478,8 @@ async fn attach_preserves_latched_fault_until_operator_clears_it() {
     assert_eq!(attached.fault_code, 0x8140);
     assert_ne!(attached.fault_bits, 0);
     assert!(app.enable().await.is_err());
+    assert!(app.meow_set_position(NODE, 0.0).await.is_err());
+    assert!(!bus.dictionary.lock().unwrap().contains_key(&(0x3001, 1)));
     assert_eq!(bus.mode.load(Ordering::Acquire), 0xaf);
     app.clear_fault().await.unwrap();
     wait_for(&app, |s| s.fault_bits == 0 && s.fault_code == 0).await;

@@ -7,9 +7,9 @@ use crate::can_lease::CanTransportGate;
 use crate::el05::{
     experiment::{ExperimentConfig, ExperimentData},
     gravity::{GravityCompensationConfig, GravityReference},
-    El05Device, El05Protocol, El05Session, El05State, El05Target,
+    El05Device, El05Session, El05State, El05Target,
 };
-use crate::el05_commands::{connect_workspace, disconnect_workspace};
+use crate::el05_commands::{connect_workspace, disconnect_workspace, MotorProfile};
 use crate::state::AppState;
 
 type CmdResult<T> = Result<T, String>;
@@ -38,29 +38,21 @@ pub async fn meow_test_connect(
     host_id: u8,
     data_bitrate: Option<u32>,
 ) -> CmdResult<El05State> {
-    if !(1..=127).contains(&host_id) {
-        return Err("The CANopen host node ID must be in 1–127".into());
-    }
-    let bitrate = match data_bitrate.unwrap_or(5_000_000) {
-        0 => None,
-        rate @ (1_000_000 | 2_000_000 | 4_000_000 | 5_000_000) => Some(rate),
-        _ => return Err("Select classic CAN or a supported FD data rate (1, 2, 4, 5 Mbps)".into()),
-    };
     connect_workspace(
         &state,
         &can_gate,
         iface,
         host_id,
-        El05Protocol::HexMeow,
+        MotorProfile::MeowTest,
         false,
-        bitrate,
+        data_bitrate,
     )
     .await
 }
 
 #[tauri::command]
 pub async fn meow_test_disconnect(state: State<'_, AppState>) -> CmdResult<()> {
-    disconnect_workspace(&state, El05Protocol::HexMeow).await
+    disconnect_workspace(&state, &state.meow_test).await
 }
 
 #[tauri::command]
@@ -84,6 +76,50 @@ pub async fn meow_test_select_motor(
     motor_id: u8,
 ) -> CmdResult<El05State> {
     session(&state).await?.attach(motor_id).await.map_err(error)
+}
+
+#[tauri::command]
+pub async fn meow_test_read_position(state: State<'_, AppState>, motor_id: u8) -> CmdResult<f64> {
+    session(&state)
+        .await?
+        .meow_read_position(motor_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn meow_test_set_position(
+    state: State<'_, AppState>,
+    motor_id: u8,
+    position_rev: f64,
+) -> CmdResult<()> {
+    session(&state)
+        .await?
+        .meow_set_position(motor_id, position_rev)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn meow_test_read_node_id(state: State<'_, AppState>, motor_id: u8) -> CmdResult<u8> {
+    session(&state)
+        .await?
+        .meow_read_node_id(motor_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+pub async fn meow_test_save_node_id(
+    state: State<'_, AppState>,
+    motor_id: u8,
+    new_id: u8,
+) -> CmdResult<()> {
+    session(&state)
+        .await?
+        .meow_save_node_id(motor_id, new_id)
+        .await
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

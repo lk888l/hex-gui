@@ -1,9 +1,9 @@
 //! Adapt the two independent Meow TPDO streams to the pendulum recorder.
 use super::{
-    hex_meow, record_motion_feedback, DeviceRecord, Inner, Shared, MIT_CONTROL_FEEDBACK_TIMEOUT,
-    READ_TIMEOUT,
+    hex_meow, record_motion_feedback, DeviceRecord, El05Protocol, El05Session, Inner, Shared,
+    FEEDBACK_TIMEOUT, MIT_CONTROL_FEEDBACK_TIMEOUT, READ_TIMEOUT,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use can_transport::CanFrame;
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
@@ -47,6 +47,54 @@ impl Shared {
 }
 
 impl Inner {
+    pub(super) fn clear_meow_selection(&self) {
+        let mut s = self.state.lock().unwrap();
+        let mut view = super::El05State::with_protocol(s.view.host_id, true, self.protocol);
+        view.tx_count = s.view.tx_count;
+        s.view = view;
+        s.last_seen = None;
+        s.feedback_times.clear();
+        s.position_window.clear();
+        s.receive_error = None;
+        s.last_sent_target = None;
+        s.last_target_sent = None;
+        s.selection_generation = s.selection_generation.wrapping_add(1);
+        s.gravity
+            .invalidate_reference("Hex-Meow motor selection cleared");
+    }
+
+    pub(super) fn meow_settings_drive(&self, motor_id: u8) -> Result<hex_meow::Drive> {
+        self.check_running()?;
+        let s = self.state.lock().unwrap();
+        ensure!(
+            self.protocol == El05Protocol::HexMeow
+                && s.view.attached
+                && s.view.motor_id == Some(motor_id),
+            "select the requested Hex-Meow motor first"
+        );
+        ensure!(
+            s.mode_confirmed
+                && s.receive_error.is_none()
+                && s.meow.fresh_status()
+                && s.feedback_times
+                    .back()
+                    .is_some_and(|time| time.elapsed() <= FEEDBACK_TIMEOUT),
+            "select the motor again to confirm fresh Hex-Meow feedback"
+        );
+        ensure!(
+            !s.armed
+                && !s.view.enabled
+                && s.target.is_none()
+                && !s.safety_hold
+                && !s.experiment.status.active
+                && !s.gravity.status.active,
+            "stop motor control and bench tests before accessing settings"
+        );
+        s.meow
+            .drive
+            .ok_or_else(|| anyhow!("select a compatible Hex-Meow motor first"))
+    }
+
     pub(super) fn meow_drive(&self) -> Result<hex_meow::Drive> {
         self.state
             .lock()
@@ -113,6 +161,83 @@ impl Inner {
         s.mode_confirmed = false;
         s.view.reporting = false;
         Ok(())
+    }
+}
+
+impl El05Session {
+    pub async fn meow_read_position(&self, motor_id: u8) -> Result<f64> {
+        let _guard = self.inner.gate.lock().await;
+        self.inner
+            .meow_settings_drive(motor_id)?
+            .read_position(self.inner.bus.as_ref())
+            .await
+    }
+
+    pub async fn meow_set_position(&self, motor_id: u8, position_rev: f64) -> Result<()> {
+        ensure!(
+            (-0.5..=0.5).contains(&position_rev),
+            "position preset must be within -0.5..0.5 rev"
+        );
+        let _start_guard = self.start_gate.lock().await;
+        let _guard = self.inner.gate.lock().await;
+        let drive = self.inner.meow_settings_drive(motor_id)?;
+        self.inner.stop_locked(false).await?;
+        ensure!(
+            self.inner.state.lock().unwrap().meow.mode_display == 0,
+            "position preset requires Disabled mode"
+        );
+        // Release the old origin and its compressed MIT mapping before the
+        // commit, even if the device applies it but its SDO reply is lost.
+        self.inner.detach_meow().await?;
+        self.inner.clear_meow_selection();
+        drive
+            .preset_position(self.inner.bus.as_ref(), position_rev as f32)
+            .await
+            .context("position preset not confirmed; select the motor and read its position")?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.attach_locked(motor_id).await.context(
+            "position preset committed; select the motor again to refresh its coordinates",
+        )?;
+        Ok(())
+    }
+
+    pub async fn meow_read_node_id(&self, motor_id: u8) -> Result<u8> {
+        let _guard = self.inner.gate.lock().await;
+        let drive = self.inner.meow_settings_drive(motor_id)?;
+        drive.stored_node_id(self.inner.bus.as_ref()).await
+    }
+
+    pub async fn meow_save_node_id(&self, motor_id: u8, new_id: u8) -> Result<()> {
+        let _start_guard = self.start_gate.lock().await;
+        let _guard = self.inner.gate.lock().await;
+        let drive = self.inner.meow_settings_drive(motor_id)?;
+        let occupied = || {
+            new_id != motor_id
+                && self
+                    .devices()
+                    .iter()
+                    .any(|node| node.motor_id == new_id && node.online)
+        };
+        let host = self.inner.state.lock().unwrap().view.host_id;
+        if !(1..=126).contains(&new_id) || matches!(new_id, 100 | 101) || new_id == host {
+            bail!("invalid, reserved, or host CANopen node ID {new_id}");
+        }
+        if occupied() {
+            bail!("CANopen node ID {new_id} is already online");
+        }
+        // Settings are writable in Pre-Operational. Release the motor first
+        // so a power cycle at the new ID never strands the bench at the old ID.
+        self.inner.stop_locked(false).await?;
+        self.inner.detach_meow().await?;
+        self.inner.clear_meow_selection();
+        let bus = self.inner.bus.as_ref();
+        async {
+            drive.check_id_available(bus, new_id).await?;
+            ensure!(!occupied(), "CANopen node ID {new_id} is already online");
+            drive.save_node_id(bus, new_id).await
+        }.await.with_context(|| format!(
+            "node ID save was not confirmed; select the motor at its current address {motor_id} to retry"
+        ))
     }
 }
 

@@ -14,13 +14,13 @@ import {
   Typography,
 } from "antd";
 import { api, errMsg } from "../api";
+import { RESERVED_NODE_IDS } from "../canProfile";
 import { nid2hex } from "../format";
 import { useI18n } from "../i18n";
 import type { DeviceSettingsResult, MotorInfo } from "../types";
 
 const NOMINAL_BITRATE = 1_000_000;
 const STANDARD_DATA_BITRATES = [1_000_000, 2_000_000, 4_000_000, 5_000_000];
-const RESERVED_NODE_IDS = new Set([100, 101, 127]);
 const READ_AFTER_SAVE_MS = 20;
 const READ_ON_DISCOVERY_MS = 750;
 

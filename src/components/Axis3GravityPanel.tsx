@@ -11,7 +11,7 @@ const DEGREES = 180 / Math.PI;
 type Props = {
   state: El05State | null; torqueMaxNm: number; zh: boolean; busy: boolean; stopping: boolean;
   run: (operation: () => Promise<unknown>, success?: string) => Promise<void>;
-  stop: () => Promise<void>; setZero: () => Promise<void>;
+  stop: () => Promise<void>; setZero?: () => Promise<void>;
 };
 
 export function Axis3GravityPanel({ state, torqueMaxNm, zh, busy, stopping, run, stop, setZero }: Props) {
@@ -109,10 +109,10 @@ export function Axis3GravityPanel({ state, torqueMaxNm, zh, busy, stopping, run,
         <label className="el05-field"><Typography.Text type="secondary">{tr("编码器与关节正方向", "Encoder to joint direction")}</Typography.Text>
           <Select value={direction} disabled={locked} style={{ width: 180 }} onChange={setDirection} options={[{ value: 1, label: tr("同向 (+1)", "Same (+1)") }, { value: -1, label: tr("反向 (−1)", "Opposite (−1)") }]} /></label>
         <Button disabled={!ready.canCapture || !referenceValid} onClick={() => void run(() => standardMitApi.captureAxis3Reference(calibration), tr("关节角度参考已记录", "Joint reference captured"))}>{tr("记录角度参考", "Capture reference")}</Button>
-        <Popconfirm title={tr("将当前编码器位置清零？", "Reset encoder position here?")} description={tr("会清除角度参考。清零读回完成后，需重新记录 URDF 角度。", "This invalidates the reference. Capture the URDF angle again after zero readback.")}
-          onConfirm={() => setZero()} disabled={locked || !state?.attached || state.enabled || !ready.fresh || !ready.atRest}>
+        {setZero && <Popconfirm title={tr("将当前编码器位置清零？", "Reset encoder position here?")} description={tr("会清除角度参考。清零读回完成后，需重新记录 URDF 角度。", "This invalidates the reference. Capture the URDF angle again after zero readback.")}
+          onConfirm={setZero} disabled={locked || !state?.attached || state.enabled || !ready.fresh || !ready.atRest}>
           <Button disabled={locked || !state?.attached || state.enabled || !ready.fresh || !ready.atRest}>{tr("可选：编码器清零", "Optional: zero encoder")}</Button>
-        </Popconfirm>
+        </Popconfirm>}
       </Space>
       <Typography.Paragraph type="secondary" style={{ marginTop: 10 }}>{tr("参考仅在本次电机连接与坐标系有效；切换电机、清零或反馈中断后必须重新记录。停止会立即撤去支撑转矩，请先托住机构。", "The reference belongs to this motor connection and coordinate frame. Recapture after selection, zeroing or a feedback gap. Stop removes support torque immediately; support the mechanism first.")}</Typography.Paragraph>
       <Tag color={mapped ? "green" : "default"}>{mapped ? tr("参考已绑定", "Reference bound") : tr("待记录参考", "Capture required")}</Tag>

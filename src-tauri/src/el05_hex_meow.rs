@@ -94,6 +94,56 @@ pub(super) struct Drive {
 }
 
 impl Drive {
+    pub(super) async fn stored_node_id(self, bus: &dyn CanBus) -> Result<u8> {
+        let [id] = read(bus, self.node, 0x2001, 1).await?;
+        ensure!(
+            (1..=127).contains(&id),
+            "invalid stored CANopen node ID {id}"
+        );
+        Ok(id)
+    }
+
+    pub(super) async fn check_id_available(self, bus: &dyn CanBus, new_id: u8) -> Result<()> {
+        use canopen_sdo::{asynch::AsyncSdoError, SdoAbortCode, SdoError};
+        if new_id == self.node {
+            return Ok(());
+        }
+        // A node without a heartbeat or identity object can still answer SDO.
+        // Only a local response timeout qualifies as an unanswered address.
+        match sdo::upload(bus, new_id, 0x2001, 1, SDO_TIMEOUT).await {
+            Err(hex_motor::Error::Sdo(AsyncSdoError::Sdo(SdoError::ClientAborted(
+                SdoAbortCode::ProtocolTimeout,
+            )))) => Ok(()),
+            Ok(_) | Err(hex_motor::Error::Sdo(AsyncSdoError::Sdo(SdoError::ServerAborted(_)))) => {
+                bail!("CANopen node ID {new_id} is occupied")
+            }
+            Err(error) => Err(error).context("could not check target CANopen node ID"),
+        }
+    }
+
+    pub(super) async fn save_node_id(self, bus: &dyn CanBus, new_id: u8) -> Result<()> {
+        let capability = u32::from_le_bytes(read(bus, self.node, 0x1010, 4).await?);
+        ensure!(
+            capability == 1,
+            "0x1010:04 does not support saving CAN settings"
+        );
+        if self.stored_node_id(bus).await? != new_id {
+            write(bus, self.node, &SdoWrite::u8(0x2001, 1, new_id)).await?;
+            ensure!(
+                self.stored_node_id(bus).await? == new_id,
+                "0x2001:01 node ID readback mismatch"
+            );
+        }
+        // A retry may see the desired ID in RAM after a failed flash write.
+        // 0x1010:04 saves just the Meow CAN settings, including that staged ID.
+        write(
+            bus,
+            self.node,
+            &SdoWrite::u32(0x1010, 4, u32::from_le_bytes(*b"save")),
+        )
+        .await
+    }
+
     pub(super) async fn attach(bus: &dyn CanBus, node: u8, host: u8) -> Result<Self> {
         ensure!(
             (1..=127).contains(&node) && (1..=127).contains(&host) && node != host,
@@ -289,6 +339,23 @@ impl Drive {
         write(bus, self.node, &build_clear_error_sdo_write()).await?;
         wait_mode(bus, self.node, 0).await?;
         write(bus, self.node, &build_disable_sdo_write()).await
+    }
+
+    pub(super) async fn read_position(self, bus: &dyn CanBus) -> Result<f64> {
+        Ok(SignedQ8_24::from_le_bytes(read(bus, self.node, 0x4564, 0).await?).to_revolutions())
+    }
+
+    pub(super) async fn preset_position(self, bus: &dyn CanBus, position_rev: f32) -> Result<()> {
+        // A fault also disables the power stage, but the preset requires the
+        // firmware's ordinary Disabled mode. Never clear a fault implicitly.
+        wait_mode(bus, self.node, 0).await?;
+        write(bus, self.node, &SdoWrite::f32(0x3001, 1, position_rev)).await?;
+        write(
+            bus,
+            self.node,
+            &SdoWrite::u32(0x3001, 2, u32::from_le_bytes(*b"pres")),
+        )
+        .await
     }
 
     pub(super) async fn detach(self, bus: &dyn CanBus) -> Result<()> {

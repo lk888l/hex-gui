@@ -1252,7 +1252,7 @@ async fn independent_workspace_disconnect_cannot_stop_the_other_app_and_native_c
     let state = crate::state::AppState::default();
     *state.standard_mit.lock().await = Some(app.clone());
     app.enable().await.unwrap();
-    crate::el05_commands::disconnect_workspace(&state, El05Protocol::Native)
+    crate::el05_commands::disconnect_workspace(&state, &state.el05)
         .await
         .unwrap();
     assert!(app.snapshot().connected && app.snapshot().enabled);
