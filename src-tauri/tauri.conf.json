@@ -44,10 +44,18 @@
         "conflicts": ["hex-motor-gui"],
         "replaces": ["hex-motor-gui"],
         "desktopTemplate": "linux/app.desktop",
-        "postInstallScript": "linux/deb-postinst.sh"
+        "postInstallScript": "linux/deb-postinst.sh",
+        "files": {
+          "/usr/lib/hexmeow-gui/hpm-usb-dfu-auth": "linux/hpm-usb-dfu-auth.sh",
+          "/usr/share/polkit-1/actions/com.hexmecha.hex-motor-gui.policy": "linux/com.hexmecha.hex-motor-gui.policy"
+        }
       },
       "rpm": {
-        "desktopTemplate": "linux/app.desktop"
+        "desktopTemplate": "linux/app.desktop",
+        "files": {
+          "/usr/lib/hexmeow-gui/hpm-usb-dfu-auth": "linux/hpm-usb-dfu-auth.sh",
+          "/usr/share/polkit-1/actions/com.hexmecha.hex-motor-gui.policy": "linux/com.hexmecha.hex-motor-gui.policy"
+        }
       }
     },
     "windows": {

@@ -31,6 +31,10 @@ legacy_is_owned() {
 
 case "$1" in
   configure)
+    if [ -f "$DPKG_ROOT/usr/lib/hexmeow-gui/hpm-usb-dfu-auth" ]; then
+      chmod 0755 "$DPKG_ROOT/usr/lib/hexmeow-gui/hpm-usb-dfu-auth" || true
+    fi
+
     for dir in /usr/share/applications /usr/local/share/applications; do
       entry="$dir/$LEGACY_NAME.desktop"
       [ -f "$DPKG_ROOT$entry" ] || continue

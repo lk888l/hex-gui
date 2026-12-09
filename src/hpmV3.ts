@@ -8,6 +8,10 @@ export interface HpmCanCaptureFields {
   uid: string;
 }
 
+export function isUsbPermissionError(errorText: string): boolean {
+  return /permission denied|os error 13|eacces|udev rule/i.test(errorText);
+}
+
 // UI validation only. Rust independently checks every field and live identity.
 export function hpmCanCaptureOptions(fields: HpmCanCaptureFields) {
   const spec = fields.spec.trim();

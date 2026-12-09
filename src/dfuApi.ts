@@ -1,5 +1,18 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+export interface HpmUsbPermissionStatus {
+  platform_requires_check: boolean;
+  authorized: boolean;
+  status: "not_applicable" | "root" | "udev_rule" | "missing_permission";
+  pkexec_available: boolean;
+  rule_path: string | null;
+}
+
+export interface HpmUsbAuthorizationResult {
+  outcome: "already_authorized" | "authorized" | "cancelled";
+  status: HpmUsbPermissionStatus;
+}
+
 export interface HpmDfuDevice {
   protocol_version: 2 | 3;
   transport: "usb" | "can";
@@ -196,6 +209,10 @@ export interface CanDfuOutcome {
 }
 
 export const hpmDfuApi = {
+  usbPermissionStatus: () =>
+    invoke<HpmUsbPermissionStatus>("hpm_dfu_usb_permission_status"),
+  authorizeUsb: () =>
+    invoke<HpmUsbAuthorizationResult>("hpm_dfu_authorize_usb"),
   probe: () => invoke<HpmDfuDevice>("hpm_dfu_probe"),
   captureSelectedCan: () => invoke<HpmDfuDevice>("hpm_dfu_capture_selected_can"),
   captureCan: (options: { spec: string; nodeId: number | null; assignNodeId: number | null;

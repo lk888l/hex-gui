@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>hexmeow</vendor>
+  <vendor_url>https://github.com/hex-meow/hex-gui</vendor_url>
+  <action id="com.hexmecha.hex-motor-gui.usb-dfu-auth">
+    <description>Authorize HPM USB DFU access</description>
+    <description xml:lang="zh_CN">授权 HPM USB 固件升级权限</description>
+    <description xml:lang="zh_TW">授權 HPM USB 韌體升級權限</description>
+    <message>Authentication is required</message>
+    <message xml:lang="zh_CN">需要身份认证</message>
+    <message xml:lang="zh_TW">需要身份認證</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/hexmeow-gui/hpm-usb-dfu-auth</annotate>
+  </action>
+</policyconfig>

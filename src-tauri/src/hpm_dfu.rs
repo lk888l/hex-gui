@@ -3,6 +3,7 @@
 use crate::can_lease::{CanOwner, CanTransportGate};
 use crate::dfu_gate::{DfuBackend, DfuMutationGate};
 use crate::dfu_release::{download_latest, ReleaseSpec};
+use crate::linux_usb_auth::{UsbAuthorizationResultDto, UsbPermissionStatusDto};
 use hpm_usb_dfu::{
     v3, ArtifactKind, DeviceInfo, FlashOutcome, PreparedArtifact, Progress, ProgressStage,
     SecurityMode, GCAN_PRODUCT_CODE, LEGACY_BL_VERSION,
@@ -47,6 +48,7 @@ struct DfuInner {
 pub struct DfuState {
     inner: Mutex<DfuInner>,
     session_lock: tokio::sync::Mutex<()>,
+    usb_auth_lock: tokio::sync::Mutex<()>,
     active: AtomicBool,
     cancel_requested: Arc<AtomicBool>,
 }
@@ -55,6 +57,7 @@ impl Default for DfuState {
         Self {
             inner: Mutex::new(DfuInner::default()),
             session_lock: tokio::sync::Mutex::new(()),
+            usb_auth_lock: tokio::sync::Mutex::new(()),
             active: AtomicBool::new(false),
             cancel_requested: Arc::new(AtomicBool::new(false)),
         }
@@ -332,6 +335,23 @@ impl From<FlashOutcome> for OutcomeDto {
             recoverable_bootloader_expected: recoverable,
         }
     }
+}
+
+#[tauri::command]
+pub async fn hpm_dfu_usb_permission_status() -> CmdResult<UsbPermissionStatusDto> {
+    tauri::async_runtime::spawn_blocking(crate::linux_usb_auth::check_usb_permission)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn hpm_dfu_authorize_usb(
+    state: State<'_, DfuState>,
+) -> CmdResult<UsbAuthorizationResultDto> {
+    let _auth_lock = state.usb_auth_lock.lock().await;
+    tauri::async_runtime::spawn_blocking(crate::linux_usb_auth::authorize_usb_with_pkexec)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

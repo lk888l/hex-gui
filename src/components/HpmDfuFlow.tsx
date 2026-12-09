@@ -21,9 +21,10 @@ import {
   type HpmDfuPrepared,
   type HpmDfuProgress,
   type HpmDfuStage,
+  type HpmUsbPermissionStatus,
 } from "../dfuApi";
 import { useI18n } from "../i18n";
-import { hpmCanCaptureOptions } from "../hpmV3";
+import { hpmCanCaptureOptions, isUsbPermissionError } from "../hpmV3";
 import "./DfuPanel.css";
 
 
@@ -38,12 +39,17 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
   const { message, modal } = AntdApp.useApp();
   const copy = useMemo(() => textFor(lang), [lang]);
   const inputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   const transport = mode === "usb" ? "usb" : "hpm-can";
   const [canFields, setCanFields] = useState({
     spec: recoverySpec ?? (navigator.userAgent.includes("Linux") ? "can0" : "gs_usb0"),
     unconfigured: false, node: "31", assignedNode: "31",
     vendor: "0x6865786D", product: "0x45564B33", uid: "",
   });
+  const [usbAuth, setUsbAuth] = useState<HpmUsbPermissionStatus | null>(null);
+  const [authorizingUsb, setAuthorizingUsb] = useState(false);
+  const [usbAuthCancelled, setUsbAuthCancelled] = useState(false);
+  const [usbAuthError, setUsbAuthError] = useState<string | null>(null);
   const [validating, setValidating] = useState(false);
   const [probing, setProbing] = useState(false);
   const [fetchingLatest, setFetchingLatest] = useState(false);
@@ -58,11 +64,69 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
   const [onlineError, setOnlineError] = useState<string | null>(null);
 
   useEffect(() => {
-    onBusyChange(busy || probing || fetchingLatest || validating);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    onBusyChange(busy || probing || fetchingLatest || validating || authorizingUsb);
     return () => onBusyChange(false);
-  }, [busy, fetchingLatest, onBusyChange, probing, validating]);
+  }, [authorizingUsb, busy, fetchingLatest, onBusyChange, probing, validating]);
 
   useEffect(() => () => { void hpmDfuApi.leave().catch(() => {}); }, []);
+
+  const requestUsbAuthorization = async (): Promise<boolean> => {
+    setAuthorizingUsb(true);
+    setUsbAuthCancelled(false);
+    setUsbAuthError(null);
+    try {
+      const result = await hpmDfuApi.authorizeUsb();
+      if (!mountedRef.current) return result.status.authorized;
+      setUsbAuth(result.status);
+      if (result.outcome === "authorized") {
+        message.success(copy.usbAuthGranted);
+        return true;
+      }
+      if (result.outcome === "already_authorized") {
+        return true;
+      }
+      setUsbAuthCancelled(true);
+      return false;
+    } catch (caught) {
+      if (mountedRef.current) {
+        setUsbAuthError(dfuError(caught));
+        const refreshed = await hpmDfuApi.usbPermissionStatus().catch(() => null);
+        if (mountedRef.current && refreshed) setUsbAuth(refreshed);
+      }
+      return false;
+    } finally {
+      if (mountedRef.current) setAuthorizingUsb(false);
+    }
+  };
+
+  useEffect(() => {
+    if (mode !== "usb") return;
+    let disposed = false;
+    void (async () => {
+      try {
+        const status = await hpmDfuApi.usbPermissionStatus();
+        if (disposed) return;
+        setUsbAuth(status);
+        if (status.platform_requires_check && !status.authorized && status.pkexec_available) {
+          await requestUsbAuthorization();
+        }
+      } catch {
+        // Non-Tauri test/browser environment: skip Linux USB permission check.
+      }
+    })();
+    return () => {
+      disposed = true;
+    };
+    // Trigger once when entering USB DFU mode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
 
   const resetArtifact = () => {
     setPrepared(null);
@@ -95,6 +159,10 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
   };
 
   const probe = async () => {
+    if (mode === "usb" && usbAuth?.platform_requires_check && !usbAuth.authorized && usbAuth.pkexec_available) {
+      const authorized = await requestUsbAuthorization();
+      if (!authorized) return;
+    }
     setProbing(true);
     setError(null);
     setDevice(null);
@@ -112,7 +180,13 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
         setOnlineError(found.protocol_version === 3 ? copy.v3LocalOnly : copy.developmentLocalOnly);
       }
     } catch (caught) {
-      setError(dfuError(caught));
+      const errText = dfuError(caught);
+      setError(errText);
+      if (mode === "usb" && isUsbPermissionError(errText)) {
+        void hpmDfuApi.usbPermissionStatus().then((status) => {
+          if (mountedRef.current) setUsbAuth(status);
+        }).catch(() => {});
+      }
     } finally {
       setProbing(false);
     }
@@ -213,6 +287,45 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 showIcon
                 message={transport === "hpm-can" ? copy.canCaptureHint : copy.bootloaderHint}
               />
+              {mode === "usb" && authorizingUsb && (
+                <Alert
+                  type="info"
+                  showIcon
+                  message={copy.usbAuthPending}
+                  description={copy.usbAuthPendingDesc}
+                />
+              )}
+              {mode === "usb" && !authorizingUsb && usbAuth?.platform_requires_check && !usbAuth.authorized && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={copy.usbAuthRequired}
+                  description={
+                    <Space direction="vertical" size="small">
+                      <Typography.Text>
+                        {usbAuthError
+                          ? usbAuthError
+                          : usbAuthCancelled
+                            ? copy.usbAuthCancelledDesc
+                            : usbAuth.pkexec_available
+                              ? copy.usbAuthRequiredDesc
+                              : copy.usbAuthNoPkexecDesc}
+                      </Typography.Text>
+                      {usbAuth.pkexec_available && (
+                        <Button
+                          type="primary"
+                          size="small"
+                          loading={authorizingUsb}
+                          disabled={busy || probing || fetchingLatest || validating}
+                          onClick={() => void requestUsbAuthorization()}
+                        >
+                          {copy.usbAuthButton}
+                        </Button>
+                      )}
+                    </Space>
+                  }
+                />
+              )}
               {mode === "selected-can" && <Typography.Text>Node-ID {selectedNode} · {lang === "zh" ? "将重新核对已选设备的完整 0x1018；如已离线，请在开始等待后重新上电。" : "Revalidate the selected full 0x1018; power-cycle after waiting if offline."}</Typography.Text>}
               {mode === "recovery-can" && (
                 <Space direction="vertical" className="dfu-stack">
@@ -231,15 +344,17 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
               )}
               <Button
                 type="primary"
-                loading={probing || fetchingLatest}
-                disabled={busy || fetchingLatest || validating}
+                loading={probing || fetchingLatest || authorizingUsb}
+                disabled={busy || fetchingLatest || validating || authorizingUsb}
                 onClick={() => void probe()}
               >
-                {fetchingLatest
-                  ? copy.downloadingLatest
-                  : probing
-                    ? copy.probing
-                    : transport === "hpm-can" ? copy.captureCan : copy.probe}
+                {authorizingUsb
+                  ? copy.usbAuthPending
+                  : fetchingLatest
+                    ? copy.downloadingLatest
+                    : probing
+                      ? copy.probing
+                      : transport === "hpm-can" ? copy.captureCan : copy.probe}
               </Button>
               {device && <>
                 {device.protocol_version === 3 && <Alert type="success" showIcon message={copy.waitLatched} />}
@@ -299,7 +414,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 className="dfu-panel__file-input"
                 type="file"
                 accept={device?.protocol_version === 3 ? ".hpmota" : ".hpmota,.bin"}
-                disabled={busy || probing || fetchingLatest || validating}
+                disabled={busy || probing || fetchingLatest || validating || authorizingUsb}
                 onChange={(event) => {
                   void fileSelected(event.currentTarget.files?.[0]);
                 }}
@@ -307,7 +422,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
               <Space wrap>
                 {device?.security_mode === "production_confidential" && (
                   <Button
-                    disabled={busy || probing || fetchingLatest || validating}
+                    disabled={busy || probing || fetchingLatest || validating || authorizingUsb}
                     loading={fetchingLatest}
                     onClick={() => void prepareLatest()}
                   >
@@ -315,7 +430,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                   </Button>
                 )}
                 <Button
-                  disabled={!device || busy || probing || fetchingLatest || validating}
+                  disabled={!device || busy || probing || fetchingLatest || validating || authorizingUsb}
                   onClick={chooseFile}
                 >
                   {copy.chooseFile}
@@ -339,7 +454,7 @@ export function HpmDfuFlow({ onBusyChange, mode = "usb", recoveryToken, recovery
                 <Button
                   danger
                   type="primary"
-                  disabled={!prepared || busy || probing || fetchingLatest || validating}
+                  disabled={!prepared || busy || probing || fetchingLatest || validating || authorizingUsb}
                   onClick={confirmUpgrade}
                 >
                   {copy.startUpgrade}
@@ -588,6 +703,18 @@ function textFor(lang: "en" | "zh") {
       closeBlocked: "升级命令正在执行。请先等待当前命令结束并取消升级，再关闭窗口。",
       deviceStep: "1 · 识别设备",
       bootloaderHint: "先点击等待，再插入或给设备上电；USB 捕获最长等待 30 秒。",
+      usbAuthPending: "正在等待系统管理员密码授权…",
+      usbAuthPendingDesc:
+        "请在弹出的系统密码框中输入密码，以授予 Linux 访问 HPM USB Bootloader (34b7:beef) 的权限。",
+      usbAuthGranted: "已获取 Linux USB 固件升级权限",
+      usbAuthRequired: "需要系统管理员权限才能访问 USB Bootloader (34b7:beef)",
+      usbAuthRequiredDesc:
+        "当前 Linux 用户尚未配置 34b7:beef 的 USB 访问权限。点击下方按钮弹出系统级 sudo 密码框完成授权（只需授权一次）。",
+      usbAuthCancelledDesc:
+        "已取消系统密码输入，当前未获得 USB 设备访问权限。点击下方按钮重新弹出系统密码框。",
+      usbAuthNoPkexecDesc:
+        "未检测到系统 pkexec 授权工具。请在终端使用 sudo 为 34b7:beef 安装 udev 规则，或使用 sudo 启动本程序。",
+      usbAuthButton: "弹出系统密码框授权 USB 权限",
       probe: "等待并捕获 USB Bootloader",
       probing: "扫描中…",
       downloadingLatest: "正在下载并校验最新固件…",
@@ -694,6 +821,18 @@ function textFor(lang: "en" | "zh") {
       "A firmware command is in progress. Wait for it, cancel safely, then close the window.",
     deviceStep: "1 · Identify device",
     bootloaderHint: "Start waiting, then connect or power on the device; USB capture waits up to 30 seconds.",
+    usbAuthPending: "Waiting for system administrator authentication…",
+    usbAuthPendingDesc:
+      "Enter your password in the system dialog to grant Linux USB access for HPM Bootloader (34b7:beef).",
+    usbAuthGranted: "Linux USB firmware upgrade permission granted",
+    usbAuthRequired: "Administrator permission is required to access USB Bootloader (34b7:beef)",
+    usbAuthRequiredDesc:
+      "This Linux user does not yet have USB permission for 34b7:beef. Click below to open the system password dialog and authorize once.",
+    usbAuthCancelledDesc:
+      "System authentication was cancelled, so USB access is not configured yet. Click below to reopen the system password dialog.",
+    usbAuthNoPkexecDesc:
+      "pkexec was not found on this system. Install the 34b7:beef udev rule with sudo in a terminal or launch the app with sudo.",
+    usbAuthButton: "Authorize USB access",
     probe: "Wait for USB Bootloader",
     probing: "Scanning…",
     downloadingLatest: "Downloading and validating the latest firmware…",

@@ -21,12 +21,13 @@ mod diag;
 mod dto;
 mod friction_calibration;
 mod hopea3;
+mod hpm_can_profiles;
 mod hpm_dfu;
 mod hpm_v3_can;
-mod hpm_can_profiles;
 mod imu;
 mod lift;
 mod lift_commission;
+mod linux_usb_auth;
 mod logging;
 mod meow_calibration;
 mod motor_factory_backup;
@@ -477,6 +478,8 @@ pub fn run() {
             can_recovery::can_recovery_start,
             can_recovery::can_recovery_cancel,
             can_recovery::can_recovery_leave,
+            hpm_dfu::hpm_dfu_usb_permission_status,
+            hpm_dfu::hpm_dfu_authorize_usb,
             hpm_dfu::hpm_dfu_probe,
             hpm_dfu::hpm_dfu_capture_can,
             hpm_dfu::hpm_dfu_capture_selected_can,
