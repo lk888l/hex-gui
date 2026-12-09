@@ -1,7 +1,21 @@
-//! DM-J4310-2EC V1.2 manual V1.4 (2026-09-14), pp. 17–19, 26.
-//! This catalog is also sent to the UI; access and bounds are enforced here.
+//! DM-J4310-2EC V1.2 manual V1.4 (2026-09-14), pp. 17–19, 26;
+//! DM-H3510 manual V2.1 (2026-09-17).
+//! These catalogs are also sent to the UI; access and bounds are enforced here.
+use std::sync::LazyLock;
+
 use anyhow::{anyhow, bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DamiaoModel {
+    #[default]
+    #[serde(rename = "DM-J4310-2EC")]
+    DmJ4310,
+    /// H3.0: rated 24 V, minimum 15 V; rated 0.1 Nm, peak 0.454 Nm.
+    /// These ratings do not prescribe protection settings or protocol mapping.
+    #[serde(rename = "DM-H3510")]
+    DmH3510,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub enum RegisterType {
@@ -197,11 +211,62 @@ pub static REGISTERS: &[DamiaoRegisterDefinition] = &[
     ro!(0x51, "xout", "输出轴位置", "Output encoder position", "telemetry", Float32, "rad", "输出轴编码器测量位置。", "Measured by the output encoder."),
 ];
 
-pub fn register_definition(address: u8) -> Result<&'static DamiaoRegisterDefinition> {
+static H3510_REGISTERS: LazyLock<Vec<DamiaoRegisterDefinition>> = LazyLock::new(|| {
     REGISTERS
         .iter()
+        .copied()
+        .filter(|entry| entry.address <= 0x24)
+        .map(|mut entry| {
+            match entry.address {
+                0x08 => {
+                    entry.note_zh = "手册表格的 0x0A（DEC 8）为笔误，使用已验证的 RID 0x08。建议 ID 小于 16；修改后校验新地址，自动切换连接。";
+                    entry.note_en = "The table's 0x0A (DEC 8) is a typo; use verified RID 0x08. IDs below 16 are recommended; the new address is verified and the session follows it.";
+                }
+                0x23 => {
+                    entry.note_zh = "H3510 V2.1 表格写 0..4，按 CAN 波特率专章采用 0..9（最高 5 Mbps）。写入后按新速率重新连接，大于 1 Mbps 使用 CAN FD。";
+                    entry.note_en = "H3510 V2.1 lists 0..4 in the table; use 0..9 from the dedicated CAN bitrate section (up to 5 Mbps). Reconnect at the new rate after writing; rates above 1 Mbps use CAN FD.";
+                }
+                _ => {}
+            }
+            entry
+        })
+        .chain([
+            ro!(0x32, "u_off", "U 相偏置", "U phase offset", "motor", Float32, "", "", ""),
+            ro!(0x33, "v_off", "V 相偏置", "V phase offset", "motor", Float32, "", "", ""),
+            ro!(0x34, "k1", "补偿因子 1", "Compensation factor 1", "motor", Float32, "", "", ""),
+            ro!(0x35, "k2", "补偿因子 2", "Compensation factor 2", "motor", Float32, "", "", ""),
+            ro!(0x36, "m_off", "电机侧角度偏移", "Motor angle offset", "motor", Float32, "", "", ""),
+            ro!(0x37, "dir", "方向", "Direction", "motor", Float32, "", "手册类型为 float，只读。", "Documented as a read-only float."),
+            ro!(0x50, "p_m", "电机当前位置", "Control position", "telemetry", Float32, "rad", "1:1 直驱单编码器的精确控制与输出轴累计位置。", "Precise control and cumulative output position of the 1:1 single-encoder direct drive."),
+            ro!(0x51, "xout", "原始输出轴寄存器", "Raw output-position register", "telemetry", Float32, "rad", "保留手册原始读取；部分 H3510 固件返回 0，位置显示使用 p_m (0x50)，不依赖此值。", "Raw register listed in the manual; some H3510 firmware returns zero. Position display uses p_m (0x50), independently of this value."),
+        ])
+        .collect()
+});
+
+pub fn register_catalog(model: DamiaoModel) -> &'static [DamiaoRegisterDefinition] {
+    match model {
+        DamiaoModel::DmJ4310 => REGISTERS,
+        DamiaoModel::DmH3510 => &H3510_REGISTERS,
+    }
+}
+
+/// Legacy callers use the J4310 catalog unless a model is explicitly selected.
+pub fn register_definition(address: u8) -> Result<&'static DamiaoRegisterDefinition> {
+    register_definition_for_model(DamiaoModel::default(), address)
+}
+
+pub fn register_definition_for_model(
+    model: DamiaoModel,
+    address: u8,
+) -> Result<&'static DamiaoRegisterDefinition> {
+    let model_name = match model {
+        DamiaoModel::DmJ4310 => "DM-J4310-2EC",
+        DamiaoModel::DmH3510 => "DM-H3510",
+    };
+    register_catalog(model)
+        .iter()
         .find(|entry| entry.address == address)
-        .ok_or_else(|| anyhow!("Register 0x{address:02X} is not listed in the DM-J4310-2EC manual"))
+        .ok_or_else(|| anyhow!("Register 0x{address:02X} is not listed in the {model_name} manual"))
 }
 
 #[cfg(test)]
@@ -228,6 +293,87 @@ mod tests {
         }
         assert!(register_definition(0x26).is_err());
         assert!(register_definition(0xFF).is_err());
+    }
+
+    #[test]
+    fn h3510_catalog_matches_v2_1_and_excludes_j4310_only_registers() {
+        let model = DamiaoModel::DmH3510;
+        let catalog = register_catalog(model);
+        let expected: Vec<u8> = (0x00..=0x24)
+            .chain(0x32..=0x37)
+            .chain([0x50, 0x51])
+            .collect();
+        assert_eq!(
+            catalog
+                .iter()
+                .map(|entry| entry.address)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(catalog.len(), 45);
+        for (address, name) in [
+            (0x32, "u_off"),
+            (0x33, "v_off"),
+            (0x34, "k1"),
+            (0x35, "k2"),
+            (0x36, "m_off"),
+            (0x37, "dir"),
+            (0x50, "p_m"),
+            (0x51, "xout"),
+        ] {
+            let entry = register_definition_for_model(model, address).unwrap();
+            assert_eq!(entry.name, name);
+            assert_eq!(entry.data_type, RegisterType::Float32);
+            assert!(!entry.writable);
+            assert!(entry.encode(1.0).is_err());
+            assert_eq!(entry.decode(1.25f32.to_le_bytes()).value, Some(1.25));
+        }
+        for address in [0x25, 0x38, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41] {
+            assert!(register_definition_for_model(model, address).is_err());
+            assert!(register_definition(address).is_ok());
+        }
+        for address in 0x32..=0x36 {
+            assert!(register_definition(address).is_err());
+        }
+        assert_eq!(register_definition(0x38).unwrap().name, "m_off");
+    }
+
+    #[test]
+    fn model_catalogs_share_common_register_access_and_bounds() {
+        assert!(std::ptr::eq(
+            register_catalog(DamiaoModel::default()),
+            REGISTERS
+        ));
+        for address in 0x00..=0x24 {
+            let legacy = register_definition(address).unwrap();
+            let h3510 = register_definition_for_model(DamiaoModel::DmH3510, address).unwrap();
+            assert_eq!(legacy.name, h3510.name);
+            assert_eq!(legacy.data_type, h3510.data_type);
+            assert_eq!(legacy.writable, h3510.writable);
+            assert_eq!(legacy.min, h3510.min);
+            assert_eq!(legacy.max, h3510.max);
+            assert_eq!(legacy.min_inclusive, h3510.min_inclusive);
+            assert_eq!(legacy.max_inclusive, h3510.max_inclusive);
+        }
+        let bitrate = register_definition_for_model(DamiaoModel::DmH3510, 0x23).unwrap();
+        for code in 0..=9 {
+            assert_eq!(bitrate.encode(code as f64).unwrap(), code);
+        }
+        for value in [-1.0, 1.5, 10.0] {
+            assert!(bitrate.encode(value).is_err());
+        }
+        assert!(bitrate.note_en.contains("0..4"));
+        assert!(bitrate.note_en.contains("0..9"));
+        let motor_id = register_definition_for_model(DamiaoModel::DmH3510, 0x08).unwrap();
+        assert_eq!(motor_id.name, "ESC_ID");
+        assert_eq!(motor_id.encode(5.0).unwrap(), 5);
+        assert!(motor_id.note_en.contains("RID 0x08"));
+        assert_eq!(
+            register_definition_for_model(DamiaoModel::DmH3510, 0x0A)
+                .unwrap()
+                .name,
+            "CTRL_MODE"
+        );
     }
 
     #[test]

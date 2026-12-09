@@ -24,7 +24,7 @@ import {
 import { api, errMsg } from "../api";
 import { useI18n } from "../i18n";
 import { useDamiaoTelemetry } from "../useDamiaoTelemetry";
-import type { DamiaoBitrateState, DamiaoConfig, DamiaoDiscoveredDevice, DamiaoIdChangeResult, DamiaoMode, DamiaoState, DamiaoTarget, DamiaoRegisterWriteResult } from "../types";
+import type { DamiaoBitrateState, DamiaoConfig, DamiaoDiscoveredDevice, DamiaoIdChangeResult, DamiaoModel, DamiaoMode, DamiaoState, DamiaoTarget, DamiaoRegisterWriteResult } from "../types";
 import { DamiaoLiveChart } from "./DamiaoLiveChart";
 import { DamiaoRegisterPanel } from "./DamiaoRegisterPanel";
 import "./DamiaoMotorPanel.css";
@@ -36,7 +36,7 @@ const MAPPING_T_MAX_NM = 10;
 const DEVICE_POLL_MS = 500;
 const BITRATE_OPTIONS = [125_000, 200_000, 250_000, 500_000, 1_000_000, 2_000_000, 2_500_000, 3_200_000, 4_000_000, 5_000_000];
 
-export function DamiaoMotorPanel({ connected, onBusyChange }: { connected: boolean; onBusyChange?: (busy: boolean) => void }) {
+export function DamiaoMotorPanel({ connected, model = "DM-J4310-2EC", onBusyChange }: { connected: boolean; model?: DamiaoModel; onBusyChange?: (busy: boolean) => void }) {
   const { message } = App.useApp();
   const { lang } = useI18n();
   const zh = lang === "zh";
@@ -245,7 +245,7 @@ export function DamiaoMotorPanel({ connected, onBusyChange }: { connected: boole
                 >
                   <div>
                     <Space style={{ justifyContent: "space-between", width: "100%" }}>
-                      <Typography.Text strong>DM-J4310-2EC</Typography.Text>
+                      <Typography.Text strong>{model}</Typography.Text>
                       <Typography.Text code>{formatCanId(device.motor_id)}</Typography.Text>
                     </Space>
                     <Space size={4} wrap>
@@ -277,6 +277,7 @@ export function DamiaoMotorPanel({ connected, onBusyChange }: { connected: boole
         <DamiaoMotorDetail
           key={manual ? `manual-${manualKey}` : `motor-${selectedMotorId ?? "default"}`}
           connected={connected}
+          model={model}
           workspaceTab={workspaceTab}
           externallyBusy={listBusy != null}
           initialDevice={manual ? undefined : selectedDevice}
@@ -293,6 +294,7 @@ export function DamiaoMotorPanel({ connected, onBusyChange }: { connected: boole
 
 function DamiaoMotorDetail({
   connected,
+  model = "DM-J4310-2EC",
   workspaceTab,
   externallyBusy,
   initialDevice,
@@ -302,6 +304,7 @@ function DamiaoMotorDetail({
   onBusyChange,
 }: {
   connected: boolean;
+  model?: DamiaoModel;
   workspaceTab: "control" | "settings";
   externallyBusy: boolean;
   initialDevice?: DamiaoDiscoveredDevice;
@@ -314,6 +317,7 @@ function DamiaoMotorDetail({
   const { lang } = useI18n();
   const zh = lang === "zh";
 
+  const hubMotor = model === "DM-H3510";
   const initialMotorId = initialDevice?.motor_id ?? 1;
   const [motorId, setMotorId] = useState(formatCanId(initialMotorId));
   const [masterId, setMasterId] = useState(formatCanId(initialDevice?.feedback_can_id ?? 0));
@@ -336,6 +340,7 @@ function DamiaoMotorDetail({
   const [idError, setIdError] = useState<string | null>(null);
   const [idOutcome, setIdOutcome] = useState<DamiaoIdChangeResult | null>(initialIdChange);
   const [bitrateState, setBitrateState] = useState<DamiaoBitrateState | null>(null);
+  const [savedBitrate, setSavedBitrate] = useState<number | null>(null);
   const [newBitrate, setNewBitrate] = useState(1_000_000);
   const [bitrateError, setBitrateError] = useState<string | null>(null);
   const [bitrateOutcome, setBitrateOutcome] = useState<DamiaoBitrateState | null>(null);
@@ -354,7 +359,7 @@ function DamiaoMotorDetail({
     velocity_rad_s: 0,
     torque_nm: 0,
     kp: 0,
-    kd: 0.1,
+    kd: hubMotor ? 0.01 : 0.1,
   });
   const [positionVelocity, setPositionVelocity] = useState({
     position_rad: 0,
@@ -389,7 +394,7 @@ function DamiaoMotorDetail({
             detectedMasterId: "实际反馈 ID",
             physicalMode: "运行时控制模式",
             mapping: "电机映射参数",
-            mappingHint: "初始化时自动读取，兼容 24 V / 48 V 电机。",
+            mappingHint: "初始化时读取实际映射，不改写电机量程。",
             attachOk: "电机已初始化，保持失能",
             detachOk: "电机已失能并卸载",
             actionOk: "命令已发送",
@@ -418,13 +423,15 @@ function DamiaoMotorDetail({
             noFeedback:
               "未收到新反馈。请确认供电、CAN_H/CAN_L、共地、双端 120 Ω、主机与电机的波特率及 CAN / CAN FD 格式一致，以及电机 ID。",
             masterMismatch: "已自动匹配电机实际反馈 ID，无需手动修改。",
-            safety:
-              "24 V 与 48 V 电机使用相同的标准 CAN 协议，出厂波特率为 1 Mbps。初始化保持失能；使能和切换模式会先确认停止，并预置当前坐标下的静止目标。",
+            safety: hubMotor
+              ? "H3510 为 1:1 直驱单编码器电机，额定 24 V，供电须不低于 15 V 且高于当前欠压阈值。额定 / 峰值转矩 0.1 / 0.454 N·m；TMAX 只是协议映射，不是机械限值。初始化保持失能，不会自动修改保护参数或写入 Flash。"
+              : "24 V 与 48 V 电机使用相同的标准 CAN 协议，出厂波特率为 1 Mbps。初始化保持失能；使能和切换模式会先确认停止，并预置当前坐标下的静止目标。",
             modeLocked:
               "切换模式会停止旧目标，确认失能和轴静止后切换；位置目标自动采用当前精确位置，速度和前馈转矩清零。已使能的电机会恢复使能。",
             targetLocked: "收到“使能”反馈后才允许发送运动目标。",
-            tmaxHint:
-              "MIT 转矩按电机读回的 TMAX 映射，不设置型号专属转矩上限。",
+            tmaxHint: hubMotor
+              ? "MIT 转矩按读回的 TMAX 编码；H3510 额定 0.1 N·m、峰值 0.454 N·m。映射范围不等于安全转矩，Kp/Kd 也会产生转矩，请从小值开始。"
+              : "MIT 转矩按电机读回的 TMAX 映射，不设置型号专属转矩上限。",
             vmaxHint:
               "MIT 速度按电机读回的 VMAX 映射；浮点速度指令不受反馈映射范围限制。",
             posVelSpeed: "最高速度",
@@ -452,7 +459,7 @@ function DamiaoMotorDetail({
             detectedMasterId: "Detected feedback ID",
             physicalMode: "Runtime control mode",
             mapping: "Motor mapping parameters",
-            mappingHint: "Read automatically on initialization; supports 24 V / 48 V motors.",
+            mappingHint: "Read the actual mapping on initialization; motor scales are not overwritten.",
             attachOk: "Motor initialized and disabled",
             detachOk: "Motor disabled and detached",
             actionOk: "Command sent",
@@ -481,18 +488,20 @@ function DamiaoMotorDetail({
             noFeedback:
               "No fresh feedback. Check power, CAN_H/CAN_L, common ground, dual 120 Ω termination, matching host/motor bitrate and CAN / CAN FD format, and the motor ID.",
             masterMismatch: "The actual feedback ID was detected and matched automatically; no manual change is needed.",
-            safety:
-              "24 V and 48 V motors share the standard CAN protocol and factory bitrate of 1 Mbps. Initialization leaves the drive disabled. Enabling and mode changes confirm a stationary shaft and preload a neutral target in the current coordinate system.",
+            safety: hubMotor
+              ? "H3510 is a 1:1 direct-drive, single-encoder motor rated at 24 V. Supply at least 15 V and stay above its configured undervoltage threshold. Rated / peak torque: 0.1 / 0.454 N·m; TMAX is a protocol scale, not a mechanical limit. Initialization leaves it disabled without changing protection or writing Flash."
+              : "24 V and 48 V motors share the standard CAN protocol and factory bitrate of 1 Mbps. Initialization leaves the drive disabled. Enabling and mode changes confirm a stationary shaft and preload a neutral target in the current coordinate system.",
             modeLocked:
               "Mode changes stop the previous target, confirm disabled and stationary feedback, and reset position to the precise current position with zero velocity and feed-forward torque. An enabled motor is enabled again afterwards.",
             targetLocked: "Motion targets unlock after an Enabled feedback frame is received.",
-            tmaxHint:
-              "MIT torque uses TMAX read from the motor, without a model-specific torque cap.",
+            tmaxHint: hubMotor
+              ? "MIT torque is encoded with the confirmed TMAX. H3510 is rated at 0.1 N·m, with a 0.454 N·m peak. Mapping is not a safe torque limit; Kp/Kd also generate torque. Start with small values."
+              : "MIT torque uses TMAX read from the motor, without a model-specific torque cap.",
             vmaxHint:
               "MIT velocity uses VMAX read from the motor. Float velocity commands are independent of the feedback mapping range.",
             posVelSpeed: "Maximum speed",
           },
-    [targetRepeats, zh],
+    [hubMotor, targetRepeats, zh],
   );
 
   const attached = connected && !detachedLocally && (state ? state.attached : !!initialDevice?.attached);
@@ -506,6 +515,8 @@ function DamiaoMotorDetail({
   const faulted = state != null && state.status_code !== 0 && state.status_code !== 1;
   const requiresReconnect = !!bitrateOutcome?.requires_reconnect || !!state?.requires_reconnect;
   const controlsReady = connected && attachedMotorId != null && !requiresReconnect;
+  const bitrateSaveReady = controlsReady && bitrateState != null && bitrateState.acknowledged && !bitrateState.requires_reconnect;
+  const bitrateSaved = bitrateSaveReady && savedBitrate === bitrateState?.bitrate;
   const motionReady = controlsReady && !!state?.online && !!state?.enabled && !faulted && mode !== "Unspecified";
   const mitPositionOutOfRange = mode === "Mit" && Math.abs(mit.position_rad) > pMax;
   const zeroReady = controlsReady && !!state?.online && state?.position_rad != null && !faulted && !busy;
@@ -526,6 +537,7 @@ function DamiaoMotorDetail({
     if (!connected) {
       setState(null);
       setBitrateState(null);
+      setSavedBitrate(null);
       setBitrateError(null);
       setBitrateOutcome(null);
       setZeroOutcome(null);
@@ -561,7 +573,7 @@ function DamiaoMotorDetail({
     targetsSeeded.current = next.mode === "Velocity" || next.position_rad != null;
     // Preserve the measured multi-turn coordinate. Silently clipping it to
     // PMAX would turn a later nonzero Kp into a different position command.
-    setMit({ position_rad: next.position_rad ?? 0, velocity_rad_s: 0, torque_nm: 0, kp: 0, kd: 0.1 });
+    setMit({ position_rad: next.position_rad ?? 0, velocity_rad_s: 0, torque_nm: 0, kp: 0, kd: hubMotor ? 0.01 : 0.1 });
     setPositionVelocity({ position_rad: next.position_rad ?? 0, velocity_rad_s: 1 });
     setForcePosition({ position_rad: next.position_rad ?? 0, velocity_rad_s: 1, current_limit_ratio: 0.1 });
     setVelocity(0);
@@ -600,6 +612,7 @@ function DamiaoMotorDetail({
     let config: DamiaoConfig;
     try {
       config = {
+        model,
         motor_id: parseCanId(motorId, 0x7ff, copy.motorId),
         master_id: parseCanId(masterId, 0x7ff, copy.masterId),
         mode,
@@ -666,6 +679,7 @@ function DamiaoMotorDetail({
         targetsSeeded.current = false;
         setState(null);
         setBitrateState(null);
+        setSavedBitrate(null);
         setBitrateOutcome(null);
         setBitrateError(null);
         setZeroOutcome(null);
@@ -746,6 +760,7 @@ function DamiaoMotorDetail({
         setMotorId(formatCanId(result.state.motor_id));
         setIdOutcome(result);
         setBitrateState(null);
+        setSavedBitrate(null);
         setRepeat(false);
         resetHistory(result.state);
         onMotorIdChanged(result);
@@ -767,6 +782,7 @@ function DamiaoMotorDetail({
     if (!controlsReady || attachedMotorId == null) return;
     await action(async () => {
       await api.damiaoSaveParameters(attachedMotorId);
+      if (bitrateSaveReady && bitrateState) setSavedBitrate(bitrateState.bitrate);
       if (idOutcome?.verified && idOutcome.state.motor_id === attachedMotorId) {
         const result = { ...idOutcome, saved: true, error: null, state: await api.damiaoGetState(attachedMotorId) };
         setIdOutcome(result);
@@ -778,6 +794,7 @@ function DamiaoMotorDetail({
   const writeRegister = async (address: number, value: number): Promise<DamiaoRegisterWriteResult> => {
     if (attachedMotorId == null) throw new Error(zh ? "请先初始化电机" : "Initialize the motor first");
     try {
+      if (address === 0x23) setSavedBitrate(null);
       const result = await api.damiaoWriteRegister(attachedMotorId, address, value);
       acceptState(result.state);
       setRepeat(false);
@@ -889,12 +906,13 @@ function DamiaoMotorDetail({
     if (attachedMotorId == null || !bitrateState || requiresReconnect) return;
     try {
       await run("", async () => {
+        setSavedBitrate(null);
         const next = await api.damiaoSetBitrate(attachedMotorId, newBitrate);
         setBitrateOutcome(next);
         setBitrateState(next.requires_reconnect ? null : next);
         setBitrateError(null);
         if (next.requires_reconnect) {
-          message.warning(zh ? "请将主机改为目标波特率后重新连接，再读取确认并保存参数" : "Reconnect the host at the target bitrate, then read to verify and save parameters");
+          message.warning(zh ? "请将主机改为目标波特率后重新连接，读取确认后可选择保存到 Flash" : "Reconnect the host at the target bitrate and verify by reading; saving to Flash is optional");
         } else {
           message.success(zh ? "已确认电机正在使用该波特率，无需修改" : "The motor already uses this bitrate; no change was needed");
         }
@@ -1020,6 +1038,7 @@ function DamiaoMotorDetail({
               ? `${zh ? "已读取" : "Read"} · ${zh ? "代码" : "code"} ${bitrateState.register_code}`
               : zh ? "初始化后自动读取，也可手动刷新" : "Read automatically after initialization; refresh to retry"}
           </Typography.Text>
+          {bitrateSaved && <Typography.Text type="success">{zh ? "已保存到 Flash" : "Saved to Flash"}</Typography.Text>}
         </div>
         <Space wrap align="end" className="damiao-bitrate-actions">
           <Button disabled={!controlsReady || busy} onClick={() => void readBitrate()}>
@@ -1036,6 +1055,9 @@ function DamiaoMotorDetail({
           <Button type="primary" disabled={!controlsReady || busy || !bitrateState || newBitrate === bitrateState.bitrate} onClick={() => void changeBitrate()}>
             {zh ? "失能并切换波特率" : "Disable & change bitrate"}
           </Button>
+          <Button disabled={!bitrateSaveReady || busy || bitrateSaved} onClick={() => void saveParameters()}>
+            {zh ? "失能并保存全部参数" : "Disable & save all parameters"}
+          </Button>
         </Space>
       </div>
       <Typography.Paragraph className="damiao-bitrate-hint" type="secondary">
@@ -1045,9 +1067,25 @@ function DamiaoMotorDetail({
       </Typography.Paragraph>
       <Typography.Paragraph className="damiao-bitrate-hint" type="secondary">
         {zh
-          ? "波特率写入后先在新速率下读取确认，再保存以便断电保留。保存会将当前全部参数（包含运行时控制模式）写入 Flash。手册建议在装机前单独配置波特率；本应用仅在目标电机单独连接时允许切换。"
-          : "Read and verify at the new rate before saving for persistence. Save writes all current parameters, including the runtime control mode, to Flash. The manual recommends configuring bitrate before installation; this app allows changing only when the target motor is connected on its own."}
+          ? "波特率写入不会自动保存。请先在新速率下重新连接并读取确认，再按需点击“失能并保存全部参数”；不保存时断电可能恢复原速率。保存会将当前全部参数（包含运行时控制模式）写入 Flash，请勿频繁保存。手册建议在装机前单独配置波特率；本应用仅在目标电机单独连接时允许切换。"
+          : "Bitrate writes do not save automatically. Reconnect at the new rate and verify by reading, then optionally use Disable & save all parameters; power loss may restore the previous rate until saved. Saving writes all current parameters, including the runtime control mode, to Flash; avoid frequent saves. The manual recommends configuring bitrate before installation; this app allows changing only when the target motor is connected on its own."}
       </Typography.Paragraph>
+      {bitrateState && (bitrateState.link_warning || (bitrateState.read_attempts ?? 0) > 1) && (
+        <Alert
+          type="warning"
+          showIcon
+          message={zh ? "波特率已读回，但 CAN 通信需要检查" : "Bitrate verified, but check CAN communication"}
+          description={<Space direction="vertical" size={4}>
+            {(bitrateState.read_attempts ?? 0) > 1 && <Typography.Text>{zh
+              ? `本次发送 ${bitrateState.read_attempts} 次只读请求后才收到匹配回复，没有修改电机参数。`
+              : `A matching reply arrived after ${bitrateState.read_attempts} read-only requests; no motor parameters were changed.`}</Typography.Text>}
+            {bitrateState.link_warning && <Typography.Text>{bitrateState.link_warning}</Typography.Text>}
+            <Typography.Text>{zh
+              ? "请检查 CAN FD 仲裁/数据时序、接线、共地和终端电阻。读到速率不代表链路稳定；先不要进行运动测试。"
+              : "Check CAN FD nominal/data timing, wiring, common ground and termination. Reading the rate does not prove link stability; do not start a motion test yet."}</Typography.Text>
+          </Space>}
+        />
+      )}
       {bitrateError && <Alert type="warning" showIcon message={zh ? "波特率尚未确认" : "Bitrate not verified"} description={bitrateError} />}
       {bitrateOutcome?.requires_reconnect && (
         <Alert
@@ -1063,7 +1101,7 @@ function DamiaoMotorDetail({
                 : zh ? `主机 CAN 波特率需设为 ${formatBitrate(bitrateOutcome.bitrate)}。` : `Set the host CAN bitrate to ${formatBitrate(bitrateOutcome.bitrate)}.`}
             </Typography.Text>
             <Typography.Text>
-              {zh ? "在顶部断开后，用匹配速率重新连接；选择电机自动初始化并读取确认，再保存参数。SocketCAN 的速率需在系统中配置。" : "Disconnect above, reconnect at the matching rate, select the motor to initialize and verify automatically, then save parameters. Configure SocketCAN timing in the system."}
+              {zh ? "在顶部断开后，用匹配速率重新连接；选择电机自动初始化并读取确认后，可在此点击“失能并保存全部参数”。SocketCAN 的速率需在系统中配置。" : "Disconnect above and reconnect at the matching rate. Select the motor to initialize and verify automatically, then optionally use Disable & save all parameters here. Configure SocketCAN timing in the system."}
             </Typography.Text>
           </Space>}
         />
@@ -1247,11 +1285,11 @@ function DamiaoMotorDetail({
               <NumberField disabled={busy} label={`${copy.speed} (rad/s)`} value={mit.velocity_rad_s} min={-vMax} max={vMax} step={0.1} onChange={(value) => setMit((current) => ({ ...current, velocity_rad_s: value }))} />
               <Tooltip title={copy.tmaxHint}>
                 <span>
-                  <NumberField disabled={busy} label={`${copy.torque} (Nm)`} value={mit.torque_nm} min={-tMax} max={tMax} step={0.05} onChange={(value) => setMit((current) => ({ ...current, torque_nm: value }))} />
+                  <NumberField disabled={busy} label={`${copy.torque} (Nm)`} value={mit.torque_nm} min={-tMax} max={tMax} step={hubMotor ? 0.005 : 0.05} onChange={(value) => setMit((current) => ({ ...current, torque_nm: value }))} />
                 </span>
               </Tooltip>
               <NumberField disabled={busy} label="Kp (Nm/rad)" value={mit.kp} min={0} max={500} step={0.1} onChange={(value) => setMit((current) => ({ ...current, kp: value }))} />
-              <NumberField disabled={busy} label="Kd (Nm·s/rad)" value={mit.kd} min={0} max={5} step={0.01} onChange={(value) => setMit((current) => ({ ...current, kd: value }))} />
+              <NumberField disabled={busy} label="Kd (Nm·s/rad)" value={mit.kd} min={0} max={5} step={hubMotor ? 0.001 : 0.01} onChange={(value) => setMit((current) => ({ ...current, kd: value }))} />
             </>
           )}
           {mode === "PositionVelocity" && (
@@ -1316,7 +1354,7 @@ function DamiaoMotorDetail({
           <div className="damiao-summary-card__content">
             <Space direction="vertical" size={3}>
               <Space align="center" wrap>
-                <Typography.Title level={4} style={{ margin: 0 }}>DM-J4310-2EC</Typography.Title>
+                <Typography.Title level={4} style={{ margin: 0 }}>{model}</Typography.Title>
                 <Typography.Text code>{formatCanId(state?.motor_id ?? initialMotorId)}</Typography.Text>
                 <Tag color={attached ? "blue" : "default"}>{attached ? copy.connected : copy.detached}</Tag>
                 {attached && statusTag}
@@ -1325,7 +1363,9 @@ function DamiaoMotorDetail({
               <Typography.Text type="secondary" className="damiao-summary-card__meta">
                 {state
                   ? `RX ${state.feedback_can_id != null ? formatCanId(state.feedback_can_id) : "—"} · ${state.feedback_rate_hz != null ? `${state.feedback_rate_hz.toFixed(1)} Hz` : "— Hz"}`
-                  : zh ? "24 V / 48 V · 标准 CAN · 选择电机自动初始化" : "24 V / 48 V · Standard CAN · Select a motor to initialize"}
+                  : hubMotor
+                                      ? zh ? "24 V · 1:1 直驱 · CAN / CAN FD · 选择电机自动初始化" : "24 V · 1:1 direct drive · CAN / CAN FD · Select a motor to initialize"
+                                      : zh ? "24 V / 48 V · CAN / CAN FD · 选择电机自动初始化" : "24 V / 48 V · CAN / CAN FD · Select a motor to initialize"}
               </Typography.Text>
             </Space>
             <Space size={8} wrap>
@@ -1361,7 +1401,7 @@ function DamiaoMotorDetail({
         {initializing && <Alert type="info" showIcon message={zh ? "正在读取电机参数并确认状态…" : "Reading motor parameters and confirming status…"} />}
 
         <div hidden={workspaceTab !== "settings"}>
-          <DamiaoRegisterPanel motorId={attachedMotorId} ready={controlsReady} busy={busy} zh={zh}
+          <DamiaoRegisterPanel model={state?.model ?? model} motorId={attachedMotorId} ready={controlsReady} busy={busy} zh={zh}
             runOperation={(operation) => run("", operation)} onWrite={writeRegister} />
         </div>
 
@@ -1421,8 +1461,12 @@ function DamiaoMotorDetail({
             {((attached && state && !state.online) || masterMismatch || state?.last_error || faulted) && feedbackAlerts}
             <Typography.Text type="secondary">
               {zh
-                ? "单圈角度显示为 −180～180°（−π～π rad），以当前零点为参考；累计位置保留转动圈数。运动目标使用控制位置坐标。"
-                : "Single-turn angle is shown from −180 to 180° (−π to π rad) relative to the current zero. Cumulative positions retain turns; motion targets use the control coordinate."}
+                ? hubMotor
+                  ? "H3510 使用单编码器 p_m (0x50) 作为控制与输出轴累计位置，不依赖 xout (0x51)。单圈角度归一化至 −180～180°，不重复乘除减速比。"
+                  : "单圈角度显示为 −180～180°（−π～π rad），以当前零点为参考；累计位置保留转动圈数。运动目标使用控制位置坐标。"
+                : hubMotor
+                  ? "H3510 uses its single encoder p_m (0x50) for both control and cumulative output position, without depending on xout (0x51). Single-turn angle is normalized to −180…180° with no extra gear-ratio conversion."
+                  : "Single-turn angle is shown from −180 to 180° (−π to π rad) relative to the current zero. Cumulative positions retain turns; motion targets use the control coordinate."}
             </Typography.Text>
             {state?.position_read_error && (
               <Alert type="warning" showIcon message={zh ? "输出轴角度尚未更新" : "Output-shaft angle not updated"} description={state.position_read_error} />

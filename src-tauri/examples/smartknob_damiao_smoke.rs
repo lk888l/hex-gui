@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
     let session = DamiaoSession::start(
         bus.clone(),
         DamiaoConfig {
+            model: damiao::DamiaoModel::DmH3510,
             motor_id: u16::from(node),
             master_id: 0,
             mode: DamiaoMode::Mit,

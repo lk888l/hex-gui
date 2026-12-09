@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Card, Descriptions, Empty, Input, Progress, Segmented, Select, Space, Table, Tag, Typography } from "antd";
 import { api, errMsg } from "../api";
-import type { DamiaoRegisterDefinition, DamiaoRegisterReading, DamiaoRegisterWriteResult } from "../types";
+import type { DamiaoModel, DamiaoRegisterDefinition, DamiaoRegisterReading, DamiaoRegisterWriteResult } from "../types";
 
 type RegisterSample = { reading?: DamiaoRegisterReading; time?: string; error?: string };
 const GROUPS: Record<string, [string, string]> = {
@@ -13,7 +13,8 @@ const GROUPS: Record<string, [string, string]> = {
 const BITRATES = ["125 kbps", "200 kbps", "250 kbps", "500 kbps", "1 Mbps", "2 Mbps", "2.5 Mbps", "3.2 Mbps", "4 Mbps", "5 Mbps"];
 const hex = (value: number, width = 2) => `0x${value.toString(16).toUpperCase().padStart(width, "0")}`;
 
-export function DamiaoRegisterPanel({ motorId, ready, busy, zh, runOperation, onWrite }: {
+export function DamiaoRegisterPanel({ model = "DM-J4310-2EC", motorId, ready, busy, zh, runOperation, onWrite }: {
+  model?: DamiaoModel;
   motorId: number | null;
   ready: boolean;
   busy: boolean;
@@ -38,21 +39,28 @@ export function DamiaoRegisterPanel({ motorId, ready, busy, zh, runOperation, on
   const editorRef = useRef<HTMLDivElement>(null);
   const mounted = useRef(true);
   const epoch = useRef(0);
+  const catalogVersion = useRef(0);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; cancelRead.current = true; epoch.current += 1; };
   }, []);
 
-  const loadCatalog = async () => {
+  const loadCatalog = useCallback(async () => {
+    const version = ++catalogVersion.current;
     setCatalogLoading(true);
     try {
-      const entries = await api.damiaoListRegisters();
-      if (mounted.current) { setCatalog(entries); setCatalogError(null); }
+      const entries = await api.damiaoListRegisters(model);
+      if (mounted.current && version === catalogVersion.current) { setCatalog(entries); setCatalogError(null); }
     } catch (error) {
-      if (mounted.current) setCatalogError(errMsg(error));
-    } finally { if (mounted.current) setCatalogLoading(false); }
-  };
-  useEffect(() => { void loadCatalog(); }, []);
+      if (mounted.current && version === catalogVersion.current) setCatalogError(errMsg(error));
+    } finally { if (mounted.current && version === catalogVersion.current) setCatalogLoading(false); }
+  }, [model]);
+  useEffect(() => {
+    setCatalog([]);
+    setCatalogError(null);
+    void loadCatalog();
+    return () => { catalogVersion.current += 1; };
+  }, [loadCatalog]);
   useEffect(() => {
     if (selected != null) editorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [selected]);
@@ -61,7 +69,7 @@ export function DamiaoRegisterPanel({ motorId, ready, busy, zh, runOperation, on
     cancelRead.current = true;
     setSamples({}); setSelected(null); setDraft(""); setDraftError(null);
     setNotice(null); setProgress(null); setReading(false);
-  }, [motorId]);
+  }, [motorId, model]);
 
   const visible = useMemo(() => catalog.filter((entry) => {
     const search = `${entry.name} ${entry.label_zh} ${entry.label_en} ${hex(entry.address)} ${entry.address}`.toLowerCase();

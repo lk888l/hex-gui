@@ -417,18 +417,18 @@ const STRINGS = {
   mitKp: { en: "kp (Nm/rad)", zh: "kp (Nm/rad)" },
   mitKd: { en: "kd (Nm·s/rad)", zh: "kd (Nm·s/rad)" },
 
-  // Dedicated DAMIAO DM-J4310-2EC workspace
-  toolDamiao: { en: "DM-J4310-2EC Motor Control", zh: "DM-J4310-2EC 电机控制" },
+  // Dedicated DAMIAO direct-CAN workspace
+  toolDamiao: { en: "DAMIAO Motor Control", zh: "达妙电机控制" },
   toolDamiaoDesc: {
-    en: "Configure and control DAMIAO DM-J4310-2EC 24 V / 48 V motors with live CAN feedback.",
-    zh: "面向达妙 DM-J4310-2EC 24 V / 48 V 电机的配置、控制与实时 CAN 反馈。",
+    en: "Select DM-J4310-2EC or DM-H3510 before connecting for model-specific configuration, control and live CAN feedback.",
+    zh: "连接前选择 DM-J4310-2EC 或 DM-H3510，使用对应型号的配置、控制与实时 CAN 反馈。",
   },
   catDamiao: { en: "Other motors", zh: "其他电机" },
   catDamiaoHint: {
     en: "Expand to choose a vendor-specific motor workspace",
     zh: "展开后选择厂商专用电机工作区",
   },
-  tagDamiaoProtocol: { en: "DAMIAO CAN 1 Mbps", zh: "达妙 CAN 1 Mbps" },
+  tagDamiaoProtocol: { en: "DAMIAO CAN / CAN FD", zh: "达妙 CAN / CAN FD" },
   toolRollerCanControl: { en: "Unit RollerCAN Motor Control", zh: "Unit RollerCAN 电机控制" },
   toolRollerCanControlDesc: {
     en: "Stock-firmware speed, position, current and encoder control over extended CAN frames.",

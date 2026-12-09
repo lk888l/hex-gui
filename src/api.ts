@@ -13,6 +13,7 @@ import type {
   DamiaoRegisterWriteResult,
   DamiaoDiscoveredDevice,
   DamiaoMode,
+  DamiaoModel,
   DamiaoState,
   DamiaoTarget,
   SmartKnobDevice,
@@ -105,7 +106,7 @@ export const api = {
   applyDeviceSettings: (request: DeviceSettingsRequest) =>
     invoke<DeviceSettingsResult>("apply_device_settings", { request }),
 
-  // DAMIAO DM-J4310-2EC (raw standard CAN, independent of CiA 402).
+  // DAMIAO direct CAN / CAN FD, independent of CiA 402.
   damiaoListDevices: () =>
     invoke<DamiaoDiscoveredDevice[]>("damiao_list_devices"),
   damiaoSafeRescan: () => invoke<void>("damiao_safe_rescan"),
@@ -114,7 +115,7 @@ export const api = {
   damiaoDetach: (motorId: number) => invoke<void>("damiao_detach", { motorId }),
   damiaoGetState: (motorId: number) =>
     invoke<DamiaoState>("damiao_get_state", { motorId }),
-  damiaoListRegisters: () => invoke<DamiaoRegisterDefinition[]>("damiao_list_registers"),
+  damiaoListRegisters: (model?: DamiaoModel) => invoke<DamiaoRegisterDefinition[]>("damiao_list_registers", { model }),
   damiaoReadRegister: (motorId: number, address: number) =>
     invoke<DamiaoRegisterReading>("damiao_read_register", { motorId, address }),
   damiaoWriteRegister: (motorId: number, address: number, value: number) =>

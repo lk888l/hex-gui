@@ -154,6 +154,15 @@ maximize it, and scroll a long page. If Epiphany is *also* laggy when large,
 it's this WebKitGTK/X11 limitation (not hexmeow-gui), and switching to Wayland
 is the fix.
 
+## DAMIAO motor control
+
+The dedicated DAMIAO workspace supports **DM-J4310-2EC** and **DM-H3510**.
+Select the model in the connection dock **before connecting CAN**. The H3510
+profile has its own register catalog and uses its single encoder's `p_m`
+position rather than the J4310 output-encoder coordinate. Live protocol
+scales are always read from the drive, never guessed from the selected model.
+See [DAMIAO setup, supply requirements and no-motion probe](docs/damiao.md).
+
 ## Packaging (Ubuntu x64)
 
 Prebuilt packages target **Ubuntu 22.04+ / x86-64**. Other distros: build from

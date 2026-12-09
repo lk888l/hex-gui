@@ -32,7 +32,7 @@ function deferred<T>() {
 
 function snapshot(overrides: Partial<DamiaoState> = {}): DamiaoState {
   return {
-    attached: true, requires_reconnect: false, motor_id: 1, master_id: 0,
+    model: "DM-J4310-2EC", attached: true, requires_reconnect: false, motor_id: 1, master_id: 0,
     feedback_can_id: 0, mode: "Mit", p_max: 12.5, v_max: 30, t_max: 10,
     online: true, enabled: true, streaming: false, status_code: 1, status: "Enabled",
     position_rad: 7, feedback_position_rad: 7, precise_position_rad: 7,

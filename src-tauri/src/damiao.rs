@@ -1,4 +1,4 @@
-//! Direct CAN control for the DAMIAO DM-J4310-2EC geared motor.
+//! Direct CAN control for DAMIAO DM-J4310-2EC and DM-H3510 motors.
 //!
 //! This motor does not speak CiA 402.  The session only borrows the physical
 //! bus opened by the v1.4 connection. A bus-level discovery monitor finds motors,
@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use can_transport::{CanBus, CanFilter, CanFrame, CanId, CanIoError, FrameKind};
+use can_transport::{
+    CanBus, CanControllerState, CanFilter, CanFrame, CanId, CanIoError, FrameKind,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -19,8 +21,13 @@ use tokio::task::JoinHandle;
 #[path = "damiao_registers.rs"]
 mod registers;
 pub use registers::{
-    register_definition, DamiaoRegisterDefinition, DamiaoRegisterReading, REGISTERS,
+    register_catalog, register_definition_for_model, DamiaoModel, DamiaoRegisterDefinition,
+    DamiaoRegisterReading,
 };
+
+// Retain the J4310-only exports for callers that have not adopted model selection.
+#[allow(unused_imports)]
+pub use registers::{register_definition, REGISTERS};
 
 const STATUS_REQUEST_ID: u16 = 0x7FF;
 const STATUS_REQUEST_COMMAND: u8 = 0xCC;
@@ -43,6 +50,9 @@ const POSITION_READ_PERIOD: Duration = Duration::from_millis(200);
 const POSITION_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const PARAMETER_RESPONSE_TIMEOUT: Duration = Duration::from_millis(800);
 const PARAMETER_SAVE_SETTLE: Duration = Duration::from_millis(30);
+const BITRATE_READ_RETRY_PERIOD: Duration = Duration::from_millis(150);
+const BITRATE_READ_MAX_ATTEMPTS: u8 = 4;
+const BUS_HEALTH_TIMEOUT: Duration = Duration::from_millis(100);
 const DOCUMENTED_BITRATES: [u32; 10] = [
     125_000, 200_000, 250_000, 500_000, 1_000_000, 2_000_000, 2_500_000, 3_200_000, 4_000_000,
     5_000_000,
@@ -104,7 +114,7 @@ pub struct DamiaoRegisterWriteResult {
 /// a confirmed value from an uncertain write. Rates above
 /// 1 Mbps select CAN FD feedback; the host interface must be configured and
 /// reopened separately before further motor commands can be sent.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DamiaoBitrateState {
     pub motor_id: u16,
     pub bitrate: u32,
@@ -112,6 +122,9 @@ pub struct DamiaoBitrateState {
     pub can_fd: bool,
     pub acknowledged: bool,
     pub requires_reconnect: bool,
+    /// Zero for a write outcome; positive only after a matched register read.
+    pub read_attempts: u8,
+    pub link_warning: Option<String>,
 }
 
 impl DamiaoBitrateState {
@@ -128,6 +141,8 @@ impl DamiaoBitrateState {
             can_fd: bitrate > 1_000_000,
             acknowledged: true,
             requires_reconnect,
+            read_attempts: 0,
+            link_warning: None,
         })
     }
 }
@@ -146,6 +161,8 @@ pub struct DamiaoIdChangeResult {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DamiaoConfig {
+    #[serde(default)]
+    pub model: DamiaoModel,
     pub motor_id: u16,
     pub master_id: u16,
     pub mode: DamiaoMode,
@@ -168,6 +185,12 @@ pub struct DamiaoDiscoveredDevice {
 }
 
 impl DamiaoConfig {
+    fn stationary_velocity_tolerance(self) -> f32 {
+        // 4095 intervals cannot encode zero exactly. At H3510 VMAX=280,
+        // the two zero-adjacent codes decode to +/-0.0684 rad/s.
+        ZERO_VELOCITY_TOLERANCE_RAD_S.max(self.v_max / 4095.0 + 1e-6)
+    }
+
     fn validate(self) -> Result<Self> {
         // ESC_ID is uint32 with an 11-bit documented range. Control frames
         // match its low 8 bits; feedback carries only the low 4 ID bits.
@@ -222,6 +245,7 @@ pub enum DamiaoTarget {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DamiaoState {
+    pub model: DamiaoModel,
     pub attached: bool,
     pub motor_id: u16,
     pub master_id: u16,
@@ -240,12 +264,15 @@ pub struct DamiaoState {
     pub status: String,
     /// Authoritative control coordinate from float p_m (0x50). This can
     /// exceed PMAX, unlike the cyclic 16-bit feedback representation.
+    /// On H3510 this is also the output-shaft coordinate (single encoder, Gr=1).
     pub position_rad: Option<f32>,
     /// Decoded 16-bit feedback position, retained only for diagnostics.
     pub feedback_position_rad: Option<f32>,
-    /// Float p_m (0x50): rotor position referred to the output shaft.
+    /// Float p_m (0x50): J4310 rotor position referred to the output shaft;
+    /// H3510 single-encoder control/output-shaft position (Gr=1).
     pub precise_position_rad: Option<f32>,
-    /// Float xout (0x51): measured by the output-shaft encoder itself.
+    /// Output-shaft coordinate: J4310 uses its separate encoder's xout (0x51);
+    /// H3510 uses p_m (0x50), shared with the control coordinate (Gr=1).
     pub output_position_rad: Option<f32>,
     pub position_read_age_ms: Option<u64>,
     pub position_read_count: u64,
@@ -265,6 +292,7 @@ pub struct DamiaoState {
 impl DamiaoState {
     fn attached(config: DamiaoConfig) -> Self {
         Self {
+            model: config.model,
             attached: true,
             motor_id: config.motor_id,
             master_id: config.master_id,
@@ -654,7 +682,7 @@ struct SharedState {
     feedback_rate_hz: Option<f32>,
 }
 
-/// One attached DM-J4310-2EC V1.1 motor.
+/// One attached DAMIAO motor with an explicitly selected register catalog.
 pub struct DamiaoSession {
     bus: Arc<dyn CanBus>,
     config: Arc<StdMutex<DamiaoConfig>>,
@@ -803,10 +831,7 @@ impl DamiaoSession {
         }
         self.stream_target.lock().unwrap().take();
         let disabled = self.confirm_disabled_locked().await?;
-        // An odd number of 12-bit mapping intervals has no exact zero code.
-        // H3510 VMAX=280 reports +/-0.0684 rad/s even for a stationary shaft.
-        let stationary_tolerance = ZERO_VELOCITY_TOLERANCE_RAD_S
-            .max(self.current_config().v_max / 4095.0 + 1e-6);
+        let stationary_tolerance = self.current_config().stationary_velocity_tolerance();
         if disabled.velocity_rad_s.abs() > stationary_tolerance {
             bail!("DAMIAO shaft is still moving ({:.3} rad/s); wait for it to stop before enabling or switching mode", disabled.velocity_rad_s);
         }
@@ -896,7 +921,8 @@ impl DamiaoSession {
         // Confirm a fresh response to disable instead of assuming that a
         // successful host transmission or a fixed sleep stopped the motor.
         let disabled = self.confirm_disabled_locked().await?;
-        if disabled.velocity_rad_s.abs() > ZERO_VELOCITY_TOLERANCE_RAD_S {
+        let stationary_tolerance = self.current_config().stationary_velocity_tolerance();
+        if disabled.velocity_rad_s.abs() > stationary_tolerance {
             bail!("DAMIAO output shaft is still moving ({:.3} rad/s); wait until it stops before saving zero. The zero-save command was not sent", disabled.velocity_rad_s);
         }
 
@@ -945,7 +971,7 @@ impl DamiaoSession {
                 };
                 if feedback.status_code == 0
                     && feedback.position_rad.abs() <= ZERO_POSITION_TOLERANCE_RAD
-                    && feedback.velocity_rad_s.abs() <= ZERO_VELOCITY_TOLERANCE_RAD_S
+                    && feedback.velocity_rad_s.abs() <= stationary_tolerance
                 {
                     // The 16-bit field can alias -25 rad (or any multiple
                     // of 2*PMAX) to zero. Confirm the actual float position.
@@ -1053,17 +1079,25 @@ impl DamiaoSession {
         Ok(())
     }
 
+    pub fn register_definition(&self, address: u8) -> Result<&'static DamiaoRegisterDefinition> {
+        register_definition_for_model(self.current_config().model, address)
+    }
+
     pub async fn read_register(&self, address: u8) -> Result<DamiaoRegisterReading> {
-        let definition = register_definition(address)?;
+        let definition = self.register_definition(address)?;
         let _guard = self.control_gate.lock().await;
         self.ensure_communication_ready()?;
+        if address == CAN_BITRATE_REGISTER {
+            let value = self.read_bitrate_locked().await?;
+            return Ok(definition.decode(value.register_code.to_le_bytes()));
+        }
         Ok(definition.decode(self.read_parameter_locked(address).await?))
     }
 
     /// ESC_ID and can_br must pass through the app-level address/bitrate
     /// transactions. All other documented RW registers use this transaction.
     pub async fn write_register(&self, address: u8, value: f64) -> Result<DamiaoRegisterReading> {
-        let definition = register_definition(address)?;
+        let definition = self.register_definition(address)?;
         let raw = definition.encode(value)?;
         if matches!(address, MOTOR_ID_REGISTER | CAN_BITRATE_REGISTER) {
             bail!("Use the dedicated motor ID / bitrate transaction for this register");
@@ -1269,7 +1303,8 @@ impl DamiaoSession {
         Ok(())
     }
 
-    /// Query both float position registers without changing motor parameters.
+    /// Query float position registers without changing motor parameters:
+    /// H3510 uses only p_m (0x50); J4310 also reads xout (0x51).
     /// Read-only polling is bounded so a missing encoder reply cannot hold
     /// motion/disable operations behind the gate for a full parameter timeout.
     pub async fn read_positions(&self) -> Result<DamiaoState> {
@@ -1284,10 +1319,16 @@ impl DamiaoSession {
                 self.read_parameter_locked(PRECISE_POSITION_REGISTER)
                     .await?,
             );
-            let output =
-                f32::from_le_bytes(self.read_parameter_locked(OUTPUT_POSITION_REGISTER).await?);
+            let output = match self.current_config().model {
+                DamiaoModel::DmJ4310 => {
+                    f32::from_le_bytes(self.read_parameter_locked(OUTPUT_POSITION_REGISTER).await?)
+                }
+                // H3510 has one magnetic encoder and a 1:1 drive; xout is not
+                // an independent output-shaft measurement on this model.
+                DamiaoModel::DmH3510 => position,
+            };
             ensure_finite("DAMIAO p_m position", position)?;
-            ensure_finite("DAMIAO xout output-encoder angle", output)?;
+            ensure_finite("DAMIAO output-shaft position", output)?;
             let mut shared = self.state.lock().unwrap();
             shared.view.position_rad = Some(position);
             shared.view.precise_position_rad = Some(position);
@@ -1325,30 +1366,14 @@ impl DamiaoSession {
     }
 
     async fn read_bitrate_locked(&self) -> Result<DamiaoBitrateState> {
-        let config = self.current_config();
-        let command = [
-            config.motor_id as u8,
-            (config.motor_id >> 8) as u8,
-            READ_PARAMETER_COMMAND,
-            CAN_BITRATE_REGISTER,
-        ];
-        let (feedback_can_id, mut rx) = self.parameter_subscription().await?;
-        let frame = CanFrame::new_data(STATUS_REQUEST_ID, &command)?;
-        self.bus.send(frame).await?;
-        let reply = wait_parameter_reply(
-            &mut *rx,
-            feedback_can_id,
-            config.motor_id,
-            READ_PARAMETER_COMMAND,
-            CAN_BITRATE_REGISTER,
-            None,
+        let (value, feedback_can_id) = read_bitrate_on_bus(
+            &*self.bus,
+            self.current_config().motor_id,
+            self.observed_feedback_id(),
         )
         .await?;
-        if let CanId::Standard(id) = reply.id() {
-            self.state.lock().unwrap().view.feedback_can_id = Some(id);
-        }
-        let code = u32::from_le_bytes(reply.data()[4..8].try_into().unwrap());
-        DamiaoBitrateState::confirmed(config.motor_id, code, false)
+        self.state.lock().unwrap().view.feedback_can_id = Some(feedback_can_id);
+        Ok(value)
     }
 
     /// The drive acknowledges at the old bitrate, then changes timing
@@ -1619,12 +1644,16 @@ impl DamiaoSession {
         }
     }
 
-    async fn parameter_subscription(&self) -> Result<(Option<u16>, Box<dyn can_transport::CanRx>)> {
+    fn observed_feedback_id(&self) -> Option<u16> {
         // The configured Master ID can be stale. Once real telemetry or a
         // parameter reply reveals it, all later replies must match that ID.
-        let observed_id = self.state.lock().unwrap().view.feedback_can_id.or_else(|| {
+        self.state.lock().unwrap().view.feedback_can_id.or_else(|| {
             (self.current_config().master_id == STATUS_REQUEST_ID).then_some(STATUS_REQUEST_ID)
-        });
+        })
+    }
+
+    async fn parameter_subscription(&self) -> Result<(Option<u16>, Box<dyn can_transport::CanRx>)> {
+        let observed_id = self.observed_feedback_id();
         let filter =
             observed_id.map_or_else(CanFilter::pass_all_standard, CanFilter::exact_standard);
         let rx = self
@@ -2021,6 +2050,109 @@ fn parameter_write_payload(motor_id: u16, register: u8, value: u32) -> [u8; 8] {
     ]
 }
 
+/// The same strictly read-only bitrate transaction used by the GUI and the
+/// hardware probe. Caller serializes it with other transactions on this motor.
+/// Lost read replies may be retried; writes, saves and special commands never
+/// pass through this helper. All attempts share one subscription and deadline.
+pub async fn read_bitrate_on_bus(
+    bus: &dyn CanBus,
+    motor_id: u16,
+    feedback_can_id: Option<u16>,
+) -> Result<(DamiaoBitrateState, u16)> {
+    if motor_id > 0x7FF || feedback_can_id.is_some_and(|id| id > 0x7FF) {
+        bail!("DAMIAO motor and feedback IDs must be 11-bit CAN IDs");
+    }
+    let filter =
+        feedback_can_id.map_or_else(CanFilter::pass_all_standard, CanFilter::exact_standard);
+    let mut rx = bus.subscribe(filter).await?;
+    let frame = CanFrame::new_data(
+        STATUS_REQUEST_ID,
+        &[
+            motor_id as u8,
+            (motor_id >> 8) as u8,
+            READ_PARAMETER_COMMAND,
+            CAN_BITRATE_REGISTER,
+        ],
+    )?;
+    let mut attempts = 0;
+    let result = tokio::time::timeout(PARAMETER_RESPONSE_TIMEOUT, async {
+        loop {
+            attempts += 1;
+            bus.send(frame.clone()).await?;
+            if attempts == BITRATE_READ_MAX_ATTEMPTS {
+                return receive_parameter_reply(
+                    &mut *rx,
+                    feedback_can_id,
+                    &[motor_id],
+                    READ_PARAMETER_COMMAND,
+                    CAN_BITRATE_REGISTER,
+                    None,
+                )
+                .await;
+            }
+            match tokio::time::timeout(
+                BITRATE_READ_RETRY_PERIOD,
+                receive_parameter_reply(
+                    &mut *rx,
+                    feedback_can_id,
+                    &[motor_id],
+                    READ_PARAMETER_COMMAND,
+                    CAN_BITRATE_REGISTER,
+                    None,
+                ),
+            )
+            .await
+            {
+                Ok(result) => return result,
+                Err(_) => continue,
+            }
+        }
+    })
+    .await;
+    let link_warning = bitrate_link_warning(bus).await;
+    let reply = match result {
+        Ok(result) => result?,
+        Err(_) => {
+            let feedback =
+                feedback_can_id.map_or_else(|| "auto-detect".into(), |id| format!("0x{id:03X}"));
+            bail!("DAMIAO motor 0x{motor_id:03X}, can_br (0x23) read was not acknowledged within {} ms after {attempts} read-only attempts (feedback ID {feedback}). {} Check the current motor ID, host nominal/data bitrate, CAN FD reception, wiring and termination; no motor parameters were changed.",
+                PARAMETER_RESPONSE_TIMEOUT.as_millis(), link_warning.as_deref().unwrap_or("No matching motor reply received."));
+        }
+    };
+    let CanId::Standard(id) = reply.id() else {
+        unreachable!()
+    };
+    let code = u32::from_le_bytes(reply.data()[4..8].try_into().unwrap());
+    let mut value = DamiaoBitrateState::confirmed(motor_id, code, false)?;
+    value.read_attempts = attempts;
+    value.link_warning = link_warning;
+    Ok((value, id))
+}
+
+async fn bitrate_link_warning(bus: &dyn CanBus) -> Option<String> {
+    let health = tokio::time::timeout(BUS_HEALTH_TIMEOUT, bus.bus_state())
+        .await
+        .ok()?
+        .ok()??;
+    let unhealthy = matches!(
+        health.state,
+        Some(
+            CanControllerState::ErrorWarning
+                | CanControllerState::ErrorPassive
+                | CanControllerState::BusOff
+                | CanControllerState::Stopped
+                | CanControllerState::Sleeping
+        )
+    ) || health.tx_errors.is_some_and(|count| count > 0)
+        || health.rx_errors.is_some_and(|count| count > 0);
+    unhealthy.then(|| format!(
+        "CAN link {:?}; TX errors={}, RX errors={}. A bitrate readback does not establish a healthy link; check CAN FD timing, wiring, common ground and termination.",
+        health.state,
+        health.tx_errors.map_or_else(|| "unknown".into(), |value| value.to_string()),
+        health.rx_errors.map_or_else(|| "unknown".into(), |value| value.to_string()),
+    ))
+}
+
 async fn wait_parameter_reply(
     rx: &mut dyn can_transport::CanRx,
     feedback_can_id: Option<u16>,
@@ -2272,8 +2404,12 @@ fn status_name(code: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::future::{poll_fn, Future};
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Poll;
 
-    use can_transport::CanCapabilities;
+    use can_transport::{CanBusState, CanCapabilities};
     use tokio::sync::mpsc;
 
     use super::*;
@@ -2376,6 +2512,144 @@ mod tests {
         }
     }
 
+    // Tokio test-util is not enabled; allow scheduler slack without allowing
+    // the 800 ms transaction deadline to restart on each read attempt.
+    const BITRATE_TEST_DEADLINE: Duration = Duration::from_millis(1200);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BitrateTransportFault {
+        Subscribe,
+        Send(usize),
+        Receive,
+    }
+
+    enum BitrateTestHealth {
+        Report(Option<CanBusState>),
+        Error,
+        Pending,
+    }
+
+    struct BitrateTestBus {
+        inner: Arc<ScriptedBus>,
+        fault: Option<BitrateTransportFault>,
+        health: BitrateTestHealth,
+        send_times: StdMutex<Vec<Instant>>,
+        subscribe_calls: AtomicUsize,
+        health_queries: AtomicUsize,
+    }
+
+    impl BitrateTestBus {
+        fn new(replies: Vec<Vec<CanFrame>>) -> Self {
+            Self {
+                inner: ScriptedBus::new(replies),
+                fault: None,
+                health: BitrateTestHealth::Report(None),
+                send_times: StdMutex::new(Vec::new()),
+                subscribe_calls: AtomicUsize::new(0),
+                health_queries: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CanBus for BitrateTestBus {
+        async fn send(&self, frame: CanFrame) -> std::result::Result<(), CanIoError> {
+            let attempt = {
+                let mut times = self.send_times.lock().unwrap();
+                times.push(Instant::now());
+                times.len()
+            };
+            if self.fault == Some(BitrateTransportFault::Send(attempt)) {
+                return Err(CanIoError::Disconnected);
+            }
+            self.inner.send(frame).await
+        }
+
+        async fn subscribe(
+            &self,
+            filter: CanFilter,
+        ) -> std::result::Result<Box<dyn can_transport::CanRx>, CanIoError> {
+            self.subscribe_calls.fetch_add(1, Ordering::Relaxed);
+            match self.fault {
+                Some(BitrateTransportFault::Subscribe) => Err(CanIoError::Disconnected),
+                Some(BitrateTransportFault::Receive) => {
+                    let (sender, receiver) = mpsc::unbounded_channel();
+                    drop(sender);
+                    Ok(Box::new(TestRx(receiver)))
+                }
+                _ => self.inner.subscribe(filter).await,
+            }
+        }
+
+        fn capabilities(&self) -> CanCapabilities {
+            self.inner.capabilities()
+        }
+
+        async fn bus_state(&self) -> std::result::Result<Option<CanBusState>, CanIoError> {
+            self.health_queries.fetch_add(1, Ordering::Relaxed);
+            match &self.health {
+                BitrateTestHealth::Report(Some(health)) => Ok(Some(CanBusState {
+                    state: health.state,
+                    tx_errors: health.tx_errors,
+                    rx_errors: health.rx_errors,
+                })),
+                BitrateTestHealth::Report(None) => Ok(None),
+                BitrateTestHealth::Error => Err(CanIoError::Disconnected),
+                BitrateTestHealth::Pending => std::future::pending().await,
+            }
+        }
+    }
+
+    fn assert_read_only_bitrate_attempts(bus: &ScriptedBus, motor_id: u16, attempts: usize) {
+        let frames = bus.frames.lock().unwrap();
+        assert_eq!(frames.len(), attempts);
+        for frame in frames.iter() {
+            assert_eq!(frame.id(), CanId::Standard(STATUS_REQUEST_ID));
+            assert_eq!(frame.kind(), FrameKind::Data);
+            assert_eq!(
+                frame.data(),
+                [motor_id as u8, (motor_id >> 8) as u8, 0x33, 0x23]
+            );
+        }
+        assert_eq!(bus.subscribers.lock().unwrap().len(), 1);
+    }
+
+    fn assert_bitrate_attempt_timing(bus: &BitrateTestBus, attempts: usize) {
+        let times = bus.send_times.lock().unwrap();
+        assert_eq!(times.len(), attempts);
+        for pair in times.windows(2) {
+            assert!(
+                pair[1].duration_since(pair[0]) >= Duration::from_millis(145),
+                "read retry must wait 150 ms (allowing timer granularity)"
+            );
+        }
+        assert_eq!(bus.subscribe_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(bus.health_queries.load(Ordering::Relaxed), 1);
+        assert!(bus
+            .inner
+            .subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, sender)| sender.is_closed()));
+    }
+
+    async fn assert_pending<F: Future>(mut future: Pin<&mut F>) {
+        poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    fn inject_unfiltered(bus: &ScriptedBus, frame: CanFrame) {
+        // Exercise the strict matcher even when a backend delivers frames
+        // outside its requested subscription filter.
+        for (_, sender) in bus.subscribers.lock().unwrap().iter() {
+            sender.send(frame.clone()).unwrap();
+        }
+    }
+
     fn bitrate_reply(command: u8, code: u32) -> CanFrame {
         let mut data = parameter_write_payload(1, CAN_BITRATE_REGISTER, code);
         data[2] = command;
@@ -2435,6 +2709,7 @@ mod tests {
 
     fn config(mode: DamiaoMode) -> DamiaoConfig {
         DamiaoConfig {
+            model: DamiaoModel::default(),
             motor_id: 1,
             master_id: 0,
             mode,
@@ -2445,7 +2720,14 @@ mod tests {
     }
 
     fn test_session(bus: Arc<dyn CanBus>, mode: DamiaoMode, enabled: bool) -> DamiaoSession {
-        let config = config(mode);
+        test_session_with_config(bus, config(mode), enabled)
+    }
+
+    fn test_session_with_config(
+        bus: Arc<dyn CanBus>,
+        config: DamiaoConfig,
+        enabled: bool,
+    ) -> DamiaoSession {
         let mut view = DamiaoState::attached(config);
         view.enabled = enabled;
         view.status_code = if enabled { 1 } else { 0 };
@@ -2478,6 +2760,150 @@ mod tests {
         let mut data = parameter_write_payload(1, address, raw);
         data[2] = command;
         CanFrame::new_data(can_id, &data).unwrap()
+    }
+
+    #[test]
+    fn legacy_config_defaults_to_j4310_and_state_reports_the_model() {
+        let config: DamiaoConfig = serde_json::from_value(serde_json::json!({
+            "motor_id": 1,
+            "master_id": 0,
+            "mode": "Mit",
+            "p_max": 12.5,
+            "v_max": 30.0,
+            "t_max": 10.0
+        }))
+        .unwrap();
+        assert_eq!(DamiaoModel::default(), DamiaoModel::DmJ4310);
+        assert_eq!(config.model, DamiaoModel::DmJ4310);
+        assert_eq!(
+            serde_json::to_value(DamiaoState::attached(config)).unwrap()["model"],
+            "DM-J4310-2EC"
+        );
+    }
+
+    #[test]
+    fn model_names_roundtrip_in_config_and_state_and_reject_unknown_models() {
+        for (model, name) in [
+            (DamiaoModel::DmJ4310, "DM-J4310-2EC"),
+            (DamiaoModel::DmH3510, "DM-H3510"),
+        ] {
+            let config = DamiaoConfig {
+                model,
+                ..config(DamiaoMode::Mit)
+            };
+            let json = serde_json::to_value(config).unwrap();
+            assert_eq!(json["model"], name);
+            let decoded: DamiaoConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded.validate().unwrap().model, model);
+            let state = DamiaoState::attached(decoded);
+            assert_eq!(state.model, model);
+            assert_eq!(serde_json::to_value(state).unwrap()["model"], name);
+        }
+        for invalid in [
+            serde_json::json!("DmH3510"),
+            serde_json::json!("DM-unknown"),
+            serde_json::Value::Null,
+        ] {
+            let mut json = serde_json::to_value(config(DamiaoMode::Mit)).unwrap();
+            json["model"] = invalid;
+            assert!(serde_json::from_value::<DamiaoConfig>(json).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn register_reads_use_each_sessions_model_catalog_and_data_types() {
+        for model in [DamiaoModel::DmJ4310, DamiaoModel::DmH3510] {
+            let catalog = register_catalog(model);
+            let raw_for = |entry: &DamiaoRegisterDefinition| match entry.data_type {
+                registers::RegisterType::Float32 => 1.25f32.to_bits(),
+                registers::RegisterType::Uint32 => 3,
+            };
+            let bus = ScriptedBus::new(
+                catalog
+                    .iter()
+                    .map(|entry| {
+                        vec![register_reply(
+                            0x23,
+                            READ_PARAMETER_COMMAND,
+                            entry.address,
+                            raw_for(entry),
+                        )]
+                    })
+                    .collect(),
+            );
+            let session = test_session_with_config(
+                bus.clone(),
+                DamiaoConfig {
+                    model,
+                    ..config(DamiaoMode::Mit)
+                },
+                true,
+            );
+            for entry in catalog {
+                let reading = session.read_register(entry.address).await.unwrap();
+                let expected = entry.decode(raw_for(entry).to_le_bytes());
+                assert_eq!(reading.address, entry.address);
+                assert_eq!(reading.raw, expected.raw);
+                assert_eq!(reading.value, expected.value);
+            }
+            let frames = bus.frames.lock().unwrap();
+            assert_eq!(frames.len(), catalog.len());
+            for (frame, entry) in frames.iter().zip(catalog) {
+                assert_eq!(frame.id(), CanId::Standard(STATUS_REQUEST_ID));
+                assert_eq!(frame.data(), [1, 0, READ_PARAMETER_COMMAND, entry.address]);
+            }
+            assert_eq!(session.snapshot().model, model);
+            assert!(session.snapshot().streaming && session.snapshot().enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn model_register_validation_rejects_cross_model_access_before_any_bus_io() {
+        for (model, name, unsupported) in [
+            (
+                DamiaoModel::DmJ4310,
+                "DM-J4310-2EC",
+                &[0x32, 0x33, 0x34, 0x35, 0x36][..],
+            ),
+            (
+                DamiaoModel::DmH3510,
+                "DM-H3510",
+                &[0x25, 0x38, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41][..],
+            ),
+        ] {
+            let bus = Arc::new(RecordingBus::default());
+            let session = test_session_with_config(
+                bus.clone(),
+                DamiaoConfig {
+                    model,
+                    ..config(DamiaoMode::Mit)
+                },
+                true,
+            );
+            for address in unsupported.iter().copied().chain([0xFF]) {
+                let error = session.read_register(address).await.unwrap_err();
+                assert!(error.to_string().contains(name));
+                let error = session.write_register(address, 1.0).await.unwrap_err();
+                assert!(error.to_string().contains(name));
+            }
+            for entry in register_catalog(model)
+                .iter()
+                .filter(|entry| !entry.writable)
+            {
+                assert!(session.write_register(entry.address, 1.0).await.is_err());
+            }
+            for (address, value) in [(0x00, 10.0), (0x03, 1.0), (0x08, 1.5), (0x23, 10.0)] {
+                assert!(session
+                    .register_definition(address)
+                    .unwrap()
+                    .encode(value)
+                    .is_err());
+                assert!(session.write_register(address, value).await.is_err());
+            }
+            assert!(bus.frames.lock().unwrap().is_empty());
+            assert!(session.snapshot().streaming && session.snapshot().enabled);
+            assert_eq!(session.snapshot().model, model);
+        }
     }
 
     #[test]
@@ -2983,6 +3409,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h3510_mapping_uses_live_scales_without_writing_ratings_or_protection() {
+        for (p_max, v_max, t_max) in [(12.5, 280.0, 1.0), (25.0, 100.0, 5.0)] {
+            let bus = ScriptedBus::new(vec![
+                vec![float_parameter_reply(POSITION_MAPPING_REGISTER, p_max)],
+                vec![float_parameter_reply(VELOCITY_MAPPING_REGISTER, v_max)],
+                vec![float_parameter_reply(TORQUE_MAPPING_REGISTER, t_max)],
+            ]);
+            let session = test_session_with_config(
+                bus.clone(),
+                DamiaoConfig {
+                    model: DamiaoModel::DmH3510,
+                    ..config(DamiaoMode::Mit)
+                },
+                false,
+            );
+            session.sync_mapping_locked().await.unwrap();
+            let state = session.snapshot();
+            assert_eq!(state.model, DamiaoModel::DmH3510);
+            assert_eq!(
+                (state.p_max, state.v_max, state.t_max),
+                (p_max, v_max, t_max)
+            );
+            let frames = bus.frames.lock().unwrap();
+            assert_eq!(frames.len(), 3);
+            for (frame, address) in frames.iter().zip([0x15, 0x16, 0x17]) {
+                assert_eq!(frame.id(), CanId::Standard(STATUS_REQUEST_ID));
+                assert_eq!(frame.data(), [1, 0, READ_PARAMETER_COMMAND, address]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_drive_mapping_cannot_commit_partial_scaling() {
         let bus = ScriptedBus::new(vec![
             vec![float_parameter_reply(POSITION_MAPPING_REGISTER, 25.0)],
@@ -2993,6 +3451,142 @@ mod tests {
         assert!(session.sync_mapping_locked().await.is_err());
         assert_eq!(session.snapshot().p_max, 12.5);
         assert_eq!(session.current_config().v_max, 30.0);
+    }
+
+    #[tokio::test]
+    async fn h3510_positions_use_nonzero_pm_for_control_and_output_without_querying_xout() {
+        let bus = ScriptedBus::new(vec![vec![
+            float_parameter_reply(OUTPUT_POSITION_REGISTER, 0.0),
+            float_parameter_reply(PRECISE_POSITION_REGISTER, -2.195),
+        ]]);
+        let session = test_session_with_config(
+            bus.clone(),
+            DamiaoConfig {
+                model: DamiaoModel::DmH3510,
+                ..config(DamiaoMode::Mit)
+            },
+            false,
+        );
+        let state = session.read_positions().await.unwrap();
+        assert_eq!(state.position_rad, Some(-2.195));
+        assert_eq!(state.precise_position_rad, Some(-2.195));
+        assert_eq!(state.output_position_rad, Some(-2.195));
+        assert_eq!(state.position_read_count, 1);
+        assert_eq!(state.position_read_age_ms, Some(0));
+        assert!(state.position_read_error.is_none());
+        assert_eq!(session.snapshot().output_position_rad, Some(-2.195));
+        let frames = bus.frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].id(), CanId::Standard(STATUS_REQUEST_ID));
+        assert_eq!(frames[0].data(), [1, 0, READ_PARAMETER_COMMAND, 0x50]);
+    }
+
+    #[tokio::test]
+    async fn h3510_missing_pm_clears_old_positions_without_falling_back_to_xout() {
+        let bus = ScriptedBus::new(vec![
+            vec![float_parameter_reply(PRECISE_POSITION_REGISTER, -2.195)],
+            vec![float_parameter_reply(OUTPUT_POSITION_REGISTER, 0.0)],
+        ]);
+        let session = test_session_with_config(
+            bus.clone(),
+            DamiaoConfig {
+                model: DamiaoModel::DmH3510,
+                ..config(DamiaoMode::Mit)
+            },
+            false,
+        );
+        session.read_positions().await.unwrap();
+        let started = Instant::now();
+        let error = session.read_positions().await.unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let state = session.snapshot();
+        assert!(state.position_rad.is_none());
+        assert!(state.precise_position_rad.is_none());
+        assert!(state.output_position_rad.is_none());
+        assert_eq!(state.position_read_count, 1);
+        assert!(state.position_read_error.unwrap().contains("timed out"));
+        let frames = bus.frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        for frame in frames.iter() {
+            assert_eq!(frame.id(), CanId::Standard(STATUS_REQUEST_ID));
+            assert_eq!(frame.data(), [1, 0, READ_PARAMETER_COMMAND, 0x50]);
+        }
+    }
+
+    #[tokio::test]
+    async fn h3510_missing_pm_prevents_position_mode_enabling_without_querying_xout() {
+        for mode in [
+            DamiaoMode::Mit,
+            DamiaoMode::PositionVelocity,
+            DamiaoMode::ForcePosition,
+        ] {
+            let bus = ScriptedBus::new(vec![
+                vec![disabled_reply()],
+                vec![float_parameter_reply(OUTPUT_POSITION_REGISTER, 0.0)],
+                vec![disabled_reply()],
+            ]);
+            let session = test_session_with_config(
+                bus.clone(),
+                DamiaoConfig {
+                    model: DamiaoModel::DmH3510,
+                    ..config(mode)
+                },
+                false,
+            );
+            let error = session.enable().await.unwrap_err();
+            assert!(error.to_string().contains("timed out"));
+            let state = session.snapshot();
+            assert!(!state.enabled && !state.streaming);
+            assert!(state.position_rad.is_none());
+            assert!(state.precise_position_rad.is_none());
+            assert!(state.output_position_rad.is_none());
+            assert_eq!(state.position_read_count, 0);
+            assert!(state.position_read_error.unwrap().contains("timed out"));
+            let frames = bus.frames.lock().unwrap();
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[0].data(), special_payload(DISABLE_COMMAND));
+            assert_eq!(frames[1].id(), CanId::Standard(STATUS_REQUEST_ID));
+            assert_eq!(frames[1].data(), [1, 0, READ_PARAMETER_COMMAND, 0x50]);
+            assert_eq!(frames[2].data(), special_payload(DISABLE_COMMAND));
+        }
+    }
+
+    #[tokio::test]
+    async fn h3510_enabling_preloads_pm_without_querying_xout() {
+        let bus = ScriptedBus::new(vec![
+            vec![disabled_reply()],
+            vec![float_parameter_reply(PRECISE_POSITION_REGISTER, -2.195)],
+            vec![mode_reply(DamiaoMode::PositionVelocity)],
+            vec![],
+            vec![telemetry_reply(1, -2.195, 0.0)],
+        ]);
+        let session = test_session_with_config(
+            bus.clone(),
+            DamiaoConfig {
+                model: DamiaoModel::DmH3510,
+                ..config(DamiaoMode::PositionVelocity)
+            },
+            false,
+        );
+        let state = session.enable().await.unwrap();
+        assert!(state.enabled && state.online && !state.streaming);
+        assert_eq!(state.position_rad, Some(-2.195));
+        assert_eq!(state.precise_position_rad, Some(-2.195));
+        assert_eq!(state.output_position_rad, Some(-2.195));
+        assert!(state.position_read_error.is_none());
+        let frames = bus.frames.lock().unwrap();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[0].data(), special_payload(DISABLE_COMMAND));
+        assert_eq!(frames[1].data(), [1, 0, READ_PARAMETER_COMMAND, 0x50]);
+        assert_eq!(
+            frames[2].data(),
+            control_mode_payload(1, DamiaoMode::PositionVelocity)
+        );
+        assert_eq!(frames[3].id(), CanId::Standard(0x101));
+        assert_eq!(&frames[3].data()[..4], &(-2.195f32).to_le_bytes());
+        assert_eq!(&frames[3].data()[4..], &0.0f32.to_le_bytes());
+        assert_eq!(frames[4].data(), special_payload(ENABLE_COMMAND));
     }
 
     #[tokio::test]
@@ -3079,6 +3673,54 @@ mod tests {
         assert!(state.precise_position_rad.is_none());
         assert!(state.output_position_rad.is_none());
         assert!(state.position_read_age_ms.unwrap() >= 1000);
+    }
+
+    #[tokio::test]
+    async fn h3510_zero_save_accepts_zero_quantization_but_rejects_the_next_speed_code() {
+        let mapping = DamiaoConfig {
+            model: DamiaoModel::DmH3510,
+            v_max: 280.0,
+            t_max: 1.0,
+            ..config(DamiaoMode::Mit)
+        };
+        for velocity_code in [2047u16, 2048, 2049] {
+            let feedback = || {
+                CanFrame::new_data(
+                    0x23u16,
+                    &[
+                        1,
+                        0x7F,
+                        0xFF,
+                        (velocity_code >> 4) as u8,
+                        ((velocity_code & 0x0F) << 4) as u8 | 0x7,
+                        0xFF,
+                        25,
+                        26,
+                    ],
+                )
+                .unwrap()
+            };
+            let bus = ScriptedBus::new(vec![
+                vec![feedback()],
+                vec![feedback()],
+                vec![float_parameter_reply(PRECISE_POSITION_REGISTER, 0.000321)],
+            ]);
+            let session = test_session_with_config(bus.clone(), mapping, true);
+            if velocity_code == 2049 {
+                let error = session.set_zero().await.unwrap_err();
+                assert!(error.to_string().contains("still moving"));
+                assert_eq!(bus.frames.lock().unwrap().len(), 1);
+            } else {
+                let state = session.set_zero().await.unwrap();
+                assert!(!state.enabled && !state.streaming);
+                assert_eq!(state.position_rad, Some(0.000321));
+                assert_eq!(state.output_position_rad, Some(0.000321));
+                let frames = bus.frames.lock().unwrap();
+                assert_eq!(frames.len(), 3);
+                assert_eq!(frames[1].data(), special_payload(SET_ZERO_COMMAND));
+                assert_eq!(frames[2].data(), [1, 0, READ_PARAMETER_COMMAND, 0x50]);
+            }
+        }
     }
 
     #[tokio::test]
@@ -3246,6 +3888,514 @@ mod tests {
             .any(|frame| frame.data().get(2) == Some(&SAVE_PARAMETERS_COMMAND)));
     }
 
+    #[tokio::test]
+    async fn register_table_bitrate_read_uses_the_same_read_only_recovery() {
+        let bus = ScriptedBus::new(vec![vec![], vec![bitrate_reply(READ_PARAMETER_COMMAND, 9)]]);
+        let session = test_session(bus.clone(), DamiaoMode::Mit, false);
+        let reading = session.read_register(CAN_BITRATE_REGISTER).await.unwrap();
+        assert_eq!(reading.address, CAN_BITRATE_REGISTER);
+        assert_eq!(reading.value, Some(9.0));
+        assert_eq!(reading.raw, 9);
+        assert_eq!(session.snapshot().feedback_can_id, Some(0x23));
+        assert_read_only_bitrate_attempts(&bus, 1, 2);
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_recovers_up_to_three_lost_replies_with_classic_and_fd_frames() {
+        let mut completed = Vec::new();
+        for fd in [false, true] {
+            for lost in 0..=3 {
+                let code = if fd { 6 } else { 4 };
+                let reply = bitrate_reply(READ_PARAMETER_COMMAND, code);
+                let reply = if fd {
+                    CanFrame::new_fd(0x23u16, reply.data(), true).unwrap()
+                } else {
+                    reply
+                };
+                let mut replies = vec![vec![]; lost];
+                replies.push(vec![reply]);
+                let bus = BitrateTestBus::new(replies);
+                let (value, feedback_id) =
+                    tokio::time::timeout(BITRATE_TEST_DEADLINE, read_bitrate_on_bus(&bus, 1, None))
+                        .await
+                        .expect("bitrate recovery exceeded the shared deadline")
+                        .unwrap();
+                assert_eq!(value.motor_id, 1);
+                assert_eq!(value.register_code, code);
+                assert_eq!(value.bitrate, if fd { 2_500_000 } else { 1_000_000 });
+                assert_eq!(value.can_fd, fd);
+                assert!(value.acknowledged);
+                assert!(!value.requires_reconnect);
+                assert_eq!(value.read_attempts, (lost + 1) as u8);
+                assert!(value.link_warning.is_none());
+                assert_eq!(feedback_id, 0x23);
+                assert_read_only_bitrate_attempts(&bus.inner, 1, lost + 1);
+                assert_bitrate_attempt_timing(&bus, lost + 1);
+                completed.push((bus, lost + 1));
+            }
+        }
+
+        tokio::time::sleep(BITRATE_READ_RETRY_PERIOD * 2).await;
+        for (bus, attempts) in completed {
+            assert_read_only_bitrate_attempts(&bus.inner, 1, attempts);
+            assert_bitrate_attempt_timing(&bus, attempts);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_four_lost_replies_time_out_with_ids_and_health_without_background_retries(
+    ) {
+        let mut completed = Vec::new();
+        for feedback_id in [Some(0x456), None] {
+            let mut bus = BitrateTestBus::new(vec![]);
+            bus.health = BitrateTestHealth::Report(Some(CanBusState {
+                state: Some(CanControllerState::BusOff),
+                tx_errors: Some(23),
+                rx_errors: Some(7),
+            }));
+            let started = Instant::now();
+            let error = tokio::time::timeout(
+                BITRATE_TEST_DEADLINE,
+                read_bitrate_on_bus(&bus, 0x321, feedback_id),
+            )
+            .await
+            .expect("four lost replies must not restart the overall timeout")
+            .unwrap_err()
+            .to_string();
+            assert!(started.elapsed() >= Duration::from_millis(800));
+            for detail in [
+                "motor 0x321",
+                "can_br (0x23)",
+                "800 ms",
+                "4 read-only attempts",
+                "BusOff",
+                "TX errors=23",
+                "RX errors=7",
+                "no motor parameters were changed",
+            ] {
+                assert!(error.contains(detail), "missing {detail:?}: {error}");
+            }
+            assert!(error.contains(if feedback_id.is_some() {
+                "feedback ID 0x456"
+            } else {
+                "feedback ID auto-detect"
+            }));
+            assert_read_only_bitrate_attempts(&bus.inner, 0x321, 4);
+            assert_bitrate_attempt_timing(&bus, 4);
+            completed.push(bus);
+        }
+
+        tokio::time::sleep(BITRATE_READ_RETRY_PERIOD * 2).await;
+        for bus in completed {
+            assert_read_only_bitrate_attempts(&bus.inner, 0x321, 4);
+            assert_bitrate_attempt_timing(&bus, 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_strict_matcher_rejects_noise_before_accepting_a_reply() {
+        for expected_id in [None, Some(0x23), Some(STATUS_REQUEST_ID)] {
+            let feedback_id = expected_id.unwrap_or(0x23);
+            let motor_id = 0x101;
+            let mut data = parameter_write_payload(motor_id, CAN_BITRATE_REGISTER, 4);
+            data[2] = READ_PARAMETER_COMMAND;
+            let mut rejected = vec![
+                CanFrame::new_data(CanId::Extended(u32::from(feedback_id)), &data).unwrap(),
+                CanFrame::new_remote(feedback_id, 8).unwrap(),
+                CanFrame::new_data(STATUS_REQUEST_ID, &data[..4]).unwrap(),
+            ];
+            if expected_id != Some(STATUS_REQUEST_ID) {
+                rejected.push(CanFrame::new_data(STATUS_REQUEST_ID, &data).unwrap());
+            }
+            if expected_id.is_some() {
+                rejected.push(CanFrame::new_data(0x24u16, &data).unwrap());
+            }
+            for (offset, value) in [
+                (0, 2),
+                (1, 0),
+                (2, WRITE_PARAMETER_COMMAND),
+                (2, SAVE_PARAMETERS_COMMAND),
+                (3, CONTROL_MODE_REGISTER),
+            ] {
+                let mut wrong = data;
+                wrong[offset] = value;
+                rejected.push(CanFrame::new_data(feedback_id, &wrong).unwrap());
+            }
+            for len in 0..8 {
+                rejected.push(CanFrame::new_data(feedback_id, &data[..len]).unwrap());
+                rejected.push(CanFrame::new_fd(feedback_id, &data[..len], true).unwrap());
+            }
+            for len in [12, 16, 64] {
+                let mut oversized = data.to_vec();
+                oversized.resize(len, 0);
+                rejected.push(CanFrame::new_fd(feedback_id, &oversized, true).unwrap());
+            }
+
+            let bus = ScriptedBus::new(vec![]);
+            let read = read_bitrate_on_bus(&*bus, motor_id, expected_id);
+            tokio::pin!(read);
+            assert_pending(read.as_mut()).await;
+            for frame in rejected {
+                inject_unfiltered(&bus, frame);
+                assert_pending(read.as_mut()).await;
+            }
+            inject_unfiltered(&bus, CanFrame::new_data(feedback_id, &data).unwrap());
+            let (value, observed_id) = tokio::time::timeout(BITRATE_TEST_DEADLINE, read)
+                .await
+                .expect("matching reply was not accepted")
+                .unwrap();
+            assert_eq!(observed_id, feedback_id);
+            assert_eq!(value.motor_id, motor_id);
+            assert_eq!(value.register_code, 4);
+            assert!(value.acknowledged);
+            assert_eq!(value.read_attempts, 1);
+            assert_read_only_bitrate_attempts(&bus, motor_id, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_invalid_code_cannot_be_replaced_by_a_later_valid_reply() {
+        for code in [10, u32::MAX] {
+            let bus = ScriptedBus::new(vec![vec![
+                bitrate_reply(READ_PARAMETER_COMMAND, code),
+                bitrate_reply(READ_PARAMETER_COMMAND, 4),
+            ]]);
+            let session = test_session(bus.clone(), DamiaoMode::Mit, false);
+            let error = tokio::time::timeout(BITRATE_TEST_DEADLINE, session.get_bitrate())
+                .await
+                .expect("invalid bitrate code must fail promptly")
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains(&format!("unsupported CAN bitrate code {code}")));
+            assert_eq!(session.snapshot().feedback_can_id, None);
+            assert!(!session.requires_reconnect());
+            tokio::time::sleep(BITRATE_READ_RETRY_PERIOD * 2).await;
+            assert_read_only_bitrate_attempts(&bus, 1, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_does_not_retry_transport_errors() {
+        let mut completed = Vec::new();
+        for (fault, sends) in [
+            (BitrateTransportFault::Subscribe, 0),
+            (BitrateTransportFault::Send(1), 1),
+            (BitrateTransportFault::Send(2), 2),
+            (BitrateTransportFault::Receive, 1),
+        ] {
+            let mut bus = BitrateTestBus::new(vec![]);
+            bus.fault = Some(fault);
+            let error = tokio::time::timeout(
+                BITRATE_TEST_DEADLINE,
+                read_bitrate_on_bus(&bus, 1, Some(0x23)),
+            )
+            .await
+            .expect("transport errors must not wait for the read deadline")
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&CanIoError::Disconnected.to_string()),
+                "{fault:?}: {error}"
+            );
+            assert!(!error.contains("not acknowledged"));
+            assert_eq!(bus.send_times.lock().unwrap().len(), sends, "{fault:?}");
+            assert_eq!(bus.subscribe_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                bus.health_queries.load(Ordering::Relaxed),
+                usize::from(fault != BitrateTransportFault::Subscribe)
+            );
+            completed.push((bus, sends));
+        }
+        tokio::time::sleep(BITRATE_READ_RETRY_PERIOD * 2).await;
+        for (bus, sends) in completed {
+            assert_eq!(bus.send_times.lock().unwrap().len(), sends);
+            assert_eq!(bus.subscribe_calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_preserves_verified_value_and_reports_unhealthy_links() {
+        use CanControllerState::*;
+
+        for (state, tx_errors, rx_errors, warns) in [
+            (Some(ErrorActive), Some(0), Some(0), false),
+            (None, None, None, false),
+            (Some(ErrorWarning), None, None, true),
+            (Some(ErrorPassive), Some(0), Some(0), true),
+            (Some(BusOff), Some(23), Some(7), true),
+            (Some(Stopped), Some(0), Some(0), true),
+            (Some(Sleeping), Some(0), Some(0), true),
+            (Some(ErrorActive), Some(1), Some(0), true),
+            (Some(ErrorActive), Some(0), Some(1), true),
+            (None, Some(1), None, true),
+        ] {
+            let mut bus = BitrateTestBus::new(vec![vec![bitrate_reply(READ_PARAMETER_COMMAND, 6)]]);
+            bus.health = BitrateTestHealth::Report(Some(CanBusState {
+                state,
+                tx_errors,
+                rx_errors,
+            }));
+            let bus = Arc::new(bus);
+            let session = test_session(bus.clone(), DamiaoMode::Mit, true);
+            let value = session.get_bitrate().await.unwrap();
+            assert!(value.acknowledged);
+            assert_eq!(value.motor_id, 1);
+            assert_eq!(value.register_code, 6);
+            assert_eq!(value.bitrate, 2_500_000);
+            assert!(value.can_fd);
+            assert_eq!(value.read_attempts, 1);
+            assert!(!value.requires_reconnect);
+            assert_eq!(value.link_warning.is_some(), warns, "{state:?}");
+            if let Some(warning) = value.link_warning {
+                assert!(warning.contains(&format!("{state:?}")));
+                for (label, count) in [("TX", tx_errors), ("RX", rx_errors)] {
+                    let count = count.map_or_else(|| "unknown".into(), |value| value.to_string());
+                    assert!(warning.contains(&format!("{label} errors={count}")));
+                }
+                assert!(warning.contains("does not establish a healthy link"));
+            }
+            let snapshot = session.snapshot();
+            assert_eq!(snapshot.feedback_can_id, Some(0x23));
+            assert!(snapshot.enabled && snapshot.streaming);
+            assert!(snapshot.last_error.is_none());
+            assert!(!session.requires_reconnect());
+            assert_read_only_bitrate_attempts(&bus.inner, 1, 1);
+            assert_bitrate_attempt_timing(&bus, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_health_unavailable_or_error_does_not_invalidate_a_matched_reply() {
+        for health in [BitrateTestHealth::Report(None), BitrateTestHealth::Error] {
+            let mut bus = BitrateTestBus::new(vec![vec![bitrate_reply(READ_PARAMETER_COMMAND, 4)]]);
+            bus.health = health;
+            let (value, feedback_id) = read_bitrate_on_bus(&bus, 1, Some(0x23)).await.unwrap();
+            assert!(value.acknowledged);
+            assert_eq!(value.bitrate, 1_000_000);
+            assert_eq!(value.read_attempts, 1);
+            assert_eq!(feedback_id, 0x23);
+            assert!(value.link_warning.is_none());
+            assert_read_only_bitrate_attempts(&bus.inner, 1, 1);
+            assert_bitrate_attempt_timing(&bus, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_health_query_is_bounded_after_success_and_read_timeout() {
+        for reply_received in [true, false] {
+            let replies = if reply_received {
+                vec![vec![bitrate_reply(READ_PARAMETER_COMMAND, 4)]]
+            } else {
+                vec![]
+            };
+            let mut bus = BitrateTestBus::new(replies);
+            bus.health = BitrateTestHealth::Pending;
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                BITRATE_TEST_DEADLINE,
+                read_bitrate_on_bus(&bus, 1, Some(0x23)),
+            )
+            .await
+            .expect("health lookup must not exceed the 800 + 100 ms budget");
+            let attempts = if reply_received {
+                let (value, _) = result.unwrap();
+                assert!(value.acknowledged);
+                assert_eq!(value.read_attempts, 1);
+                assert!(value.link_warning.is_none());
+                assert!(started.elapsed() >= Duration::from_millis(100));
+                1
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("4 read-only attempts"));
+                assert!(started.elapsed() >= Duration::from_millis(900));
+                4
+            };
+            assert_read_only_bitrate_attempts(&bus.inner, 1, attempts);
+            assert_bitrate_attempt_timing(&bus, attempts);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_bitrate_read_waits_for_control_gate_before_subscribing_or_sending() {
+        let bus = ScriptedBus::new(vec![vec![bitrate_reply(READ_PARAMETER_COMMAND, 4)]]);
+        let session = test_session(bus.clone(), DamiaoMode::Mit, false);
+        let guard = session.control_gate.lock().await;
+        let read = session.get_bitrate();
+        tokio::pin!(read);
+        assert_pending(read.as_mut()).await;
+        assert!(bus.frames.lock().unwrap().is_empty());
+        assert!(bus.subscribers.lock().unwrap().is_empty());
+        drop(guard);
+        let value = tokio::time::timeout(BITRATE_TEST_DEADLINE, read)
+            .await
+            .expect("releasing the gate must unblock the read")
+            .unwrap();
+        assert_eq!(value.read_attempts, 1);
+        assert_eq!(session.snapshot().feedback_can_id, Some(0x23));
+        assert!(session.control_gate.try_lock().is_ok());
+        assert_read_only_bitrate_attempts(&bus, 1, 1);
+    }
+
+    #[tokio::test]
+    async fn session_bitrate_read_holds_gate_across_retries_and_health_before_motion_or_write() {
+        for write_register in [false, true] {
+            let mut replies = vec![vec![], vec![bitrate_reply(READ_PARAMETER_COMMAND, 4)]];
+            if write_register {
+                replies.extend([
+                    vec![disabled_reply()],
+                    vec![register_reply(
+                        0x23,
+                        WRITE_PARAMETER_COMMAND,
+                        0x19,
+                        2.5f32.to_bits(),
+                    )],
+                    vec![register_reply(
+                        0x23,
+                        READ_PARAMETER_COMMAND,
+                        0x19,
+                        2.5f32.to_bits(),
+                    )],
+                ]);
+            }
+            let mut bus = BitrateTestBus::new(replies);
+            bus.health = BitrateTestHealth::Pending;
+            let bus = Arc::new(bus);
+            // This helper creates no hardware connection or background tasks.
+            let session = test_session(bus.clone(), DamiaoMode::Mit, true);
+            let read = session.get_bitrate();
+            tokio::pin!(read);
+            assert_pending(read.as_mut()).await;
+            assert!(session.control_gate.try_lock().is_err());
+            assert_read_only_bitrate_attempts(&bus.inner, 1, 1);
+
+            let operation = async {
+                if write_register {
+                    session.write_register(0x19, 2.5).await?;
+                } else {
+                    session
+                        .send_target(
+                            DamiaoTarget::Mit {
+                                position_rad: 0.0,
+                                velocity_rad_s: 0.0,
+                                torque_nm: 0.0,
+                                kp: 0.0,
+                                kd: 0.0,
+                            },
+                            false,
+                        )
+                        .await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::pin!(operation);
+            assert_pending(operation.as_mut()).await;
+            tokio::time::timeout(BITRATE_TEST_DEADLINE, async {
+                tokio::select! {
+                    biased;
+                    result = operation.as_mut() => panic!("operation bypassed the read gate: {result:?}"),
+                    result = read.as_mut() => panic!("read did not await the stalled health query: {result:?}"),
+                    _ = async {
+                        while bus.health_queries.load(Ordering::Relaxed) == 0 {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    } => {}
+                }
+            }).await.expect("read never reached the health query");
+            assert!(session.control_gate.try_lock().is_err());
+            assert_pending(operation.as_mut()).await;
+            assert_read_only_bitrate_attempts(&bus.inner, 1, 2);
+            assert!(session.snapshot().enabled && session.snapshot().streaming);
+
+            let value = tokio::time::timeout(BITRATE_TEST_DEADLINE, async {
+                tokio::select! {
+                    biased;
+                    result = operation.as_mut() => panic!("operation ran before the read completed: {result:?}"),
+                    result = read.as_mut() => result,
+                }
+            }).await.expect("read did not finish after its bounded health query").unwrap();
+            assert!(value.acknowledged);
+            assert_eq!(value.read_attempts, 2);
+            assert_eq!(session.snapshot().feedback_can_id, Some(0x23));
+            assert_read_only_bitrate_attempts(&bus.inner, 1, 2);
+            tokio::time::timeout(BITRATE_TEST_DEADLINE, operation)
+                .await
+                .expect("operation stayed blocked after the read completed")
+                .unwrap();
+            let frames = bus.inner.frames.lock().unwrap();
+            if write_register {
+                assert_eq!(frames.len(), 5);
+                assert_eq!(frames[2].data(), special_payload(DISABLE_COMMAND));
+                assert_eq!(
+                    frames[3].data(),
+                    parameter_write_payload(1, 0x19, 2.5f32.to_bits())
+                );
+                assert_eq!(frames[4].data(), [1, 0, READ_PARAMETER_COMMAND, 0x19]);
+            } else {
+                assert_eq!(frames.len(), 3);
+                assert_eq!(frames[2].id(), CanId::Standard(1));
+                assert_eq!(frames[2].data().len(), 8);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bitrate_read_retries_do_not_repeat_bitrate_writes_or_flash_saves() {
+        for save in [false, true] {
+            let bus = ScriptedBus::new(vec![
+                vec![],
+                vec![],
+                vec![bitrate_reply(READ_PARAMETER_COMMAND, 4)],
+                vec![disabled_reply()],
+                vec![],
+            ]);
+            let session = test_session(bus.clone(), DamiaoMode::Mit, false);
+            let operation = async {
+                if save {
+                    assert!(session
+                        .save_parameters()
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("not acknowledged"));
+                    assert!(!session.requires_reconnect());
+                } else {
+                    let value = session.set_bitrate(500_000).await.unwrap();
+                    assert!(!value.acknowledged);
+                    assert!(value.requires_reconnect);
+                    assert_eq!(value.read_attempts, 0);
+                    assert!(value.link_warning.is_none());
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), operation)
+                .await
+                .expect("write/save failure was not bounded");
+            tokio::time::sleep(BITRATE_READ_RETRY_PERIOD * 2).await;
+            let frames = bus.frames.lock().unwrap();
+            assert_eq!(frames.len(), 5, "only read-only can_br requests may repeat");
+            for frame in &frames[..3] {
+                assert_eq!(frame.id(), CanId::Standard(STATUS_REQUEST_ID));
+                assert_eq!(
+                    frame.data(),
+                    [1, 0, READ_PARAMETER_COMMAND, CAN_BITRATE_REGISTER]
+                );
+            }
+            assert_eq!(frames[3].data(), special_payload(DISABLE_COMMAND));
+            assert_eq!(frames[4].id(), CanId::Standard(STATUS_REQUEST_ID));
+            if save {
+                assert_eq!(frames[4].data(), [1, 0, SAVE_PARAMETERS_COMMAND, 1]);
+            } else {
+                assert_eq!(
+                    frames[4].data(),
+                    parameter_write_payload(1, CAN_BITRATE_REGISTER, 3)
+                );
+            }
+            assert_eq!(bus.subscribers.lock().unwrap().len(), 3);
+        }
+    }
+
     #[test]
     fn supports_every_documented_classic_and_fd_bitrate_code() {
         for (code, bitrate) in DOCUMENTED_BITRATES.into_iter().enumerate() {
@@ -3272,6 +4422,8 @@ mod tests {
         assert!(value.can_fd);
         assert!(value.acknowledged);
         assert!(!value.requires_reconnect);
+        assert_eq!(value.read_attempts, 1);
+        assert!(value.link_warning.is_none());
         assert_eq!(session.snapshot().feedback_can_id, Some(0x23));
         assert_eq!(bus.frames.lock().unwrap()[0].data(), [1, 0, 0x33, 0x23]);
     }
@@ -3332,6 +4484,8 @@ mod tests {
         let session = test_session(bus.clone(), DamiaoMode::Mit, true);
         let value = session.set_bitrate(500_000).await.unwrap();
         assert!(value.acknowledged && value.requires_reconnect);
+        assert_eq!(value.read_attempts, 0);
+        assert!(value.link_warning.is_none());
         assert!(session.requires_reconnect());
         assert!(!session.snapshot().streaming);
         assert!(!session.snapshot().enabled);
@@ -3412,13 +4566,15 @@ mod tests {
             vec![disabled_reply()],
             vec![CanFrame::new_data(0x23u16, &[1, 0, 0xAA, 2]).unwrap()],
         ]);
-        let session = test_session(bus, DamiaoMode::Mit, true);
+        let session = test_session(bus.clone(), DamiaoMode::Mit, true);
         assert!(session
             .save_parameters()
             .await
             .unwrap_err()
             .to_string()
             .contains("not acknowledged"));
+        assert_eq!(bus.frames.lock().unwrap().len(), 3);
+        assert_eq!(bus.frames.lock().unwrap()[2].data(), [1, 0, 0xAA, 1]);
     }
 
     #[tokio::test]

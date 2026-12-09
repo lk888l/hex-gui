@@ -5,7 +5,7 @@ import test, { type TestContext } from "node:test";
 import ts from "typescript";
 import * as canProfile from "../src/canProfile.ts";
 import * as format from "../src/format.ts";
-import type { ConnectionInfo, MotorInfo } from "../src/types.ts";
+import type { ConnectionInfo, DamiaoModel, MotorInfo } from "../src/types.ts";
 
 const require = createRequire(import.meta.url);
 const React = require("react");
@@ -17,6 +17,7 @@ type Props = {
   devices: MotorInfo[];
   disconnectDisabled?: boolean;
   damiao?: boolean;
+  damiaoModel?: DamiaoModel;
 };
 type ConnectRequest = [string, number, number, boolean, number | undefined];
 
@@ -91,7 +92,10 @@ function mountConnection(t: TestContext, initial: Partial<Props> = {}) {
     connected: false, broadcastHeartbeat: true, devices: [motor], ...initial,
   };
   let renderer: any;
-  const render = () => React.createElement(ConnectBar, { ...props, onChange(connected: boolean) {
+  const render = () => React.createElement(ConnectBar, { ...props, onDamiaoModelChange(model: DamiaoModel) {
+    props = { ...props, damiaoModel: model };
+    renderer.update(render());
+  }, onChange(connected: boolean) {
     changes.push(connected);
     props = { ...props, connected };
     renderer.update(render());
@@ -113,7 +117,8 @@ function mountConnection(t: TestContext, initial: Partial<Props> = {}) {
     setInput(index: number, value: string) {
       act(() => renderer.root.findAllByType("Input")[index].props.onChange({ target: { value } }));
     },
-    setBitrate(value: number) { act(() => renderer.root.findByType("Select").props.onChange(value)); },
+    setBitrate(value: number) { act(() => renderer.root.findAllByType("Select").find((node: any) => !node.props["aria-label"]).props.onChange(value)); },
+    setModel(value: DamiaoModel) { act(() => renderer.root.findAllByType("Select").find((node: any) => node.props["aria-label"] === "Motor model").props.onChange(value)); },
     async click(label: string) {
       const node = button(label);
       assert.ok(node, `Missing ${label} button`);
@@ -157,8 +162,9 @@ for (const bitrate of [250_000, 3_200_000]) {
   test(`DAMIAO ${bitrate} connection uses dedicated timing without CANopen warnings`, async (t) => {
     const h = mountConnection(t, { damiao: true, broadcastHeartbeat: false });
     assert.equal(h.inputs.length, 1, "The CANopen host node field must be hidden");
-    assert.equal(h.selects[0].props.value, 1_000_000);
-    assert.deepEqual(h.selects[0].props.options.map((option: any) => option.value), [
+    assert.equal(h.selects[0].props.value, "DM-J4310-2EC");
+    assert.equal(h.selects[1].props.value, 1_000_000);
+    assert.deepEqual(h.selects[1].props.options.map((option: any) => option.value), [
       125_000, 200_000, 250_000, 500_000, 1_000_000,
       2_000_000, 2_500_000, 3_200_000, 4_000_000, 5_000_000,
     ]);
@@ -169,9 +175,39 @@ for (const bitrate of [250_000, 3_200_000]) {
     assert.equal(h.alerts.length, 0, "CANopen validation must not reject a DAMIAO profile");
     assert.equal(h.inputs[0].props.disabled, true);
     assert.equal(h.selects[0].props.disabled, true);
+    assert.equal(h.selects[1].props.disabled, true);
     assert.deepEqual(h.errors, []);
   });
 }
+
+test("H3510 can be selected before connecting and stays selected through reconnect", async (t) => {
+  const h = mountConnection(t, { damiao: true });
+  assert.deepEqual(h.selects[0].props.options.map((option: any) => option.value),
+    ["DM-J4310-2EC", "DM-H3510"]);
+  assert.equal(h.selects[0].props.disabled, false);
+  h.setModel("DM-H3510");
+  h.setBitrate(5_000_000);
+  await h.click("connect");
+  assert.equal(h.selects[0].props.value, "DM-H3510");
+  assert.equal(h.selects[0].props.disabled, true);
+  assert.deepEqual(h.requests, [["gs_usb0", 5_000_000, 10, true, 5_000_000]]);
+  await h.click("disconnect");
+  assert.equal(h.selects[0].props.disabled, false);
+  assert.equal(h.selects[0].props.value, "DM-H3510");
+  await h.click("connect");
+  assert.equal(h.selects[0].props.value, "DM-H3510");
+});
+
+test("SocketCAN also selects a model while retaining system-configured timing", async (t) => {
+  const h = mountConnection(t, { damiao: true });
+  h.setInput(0, "can3");
+  assert.equal(h.selects.length, 1, "SocketCAN must not expose a misleading timing selector");
+  h.setModel("DM-H3510");
+  await h.click("connect");
+  assert.equal(h.selects[0].props.value, "DM-H3510");
+  assert.equal(h.selects[0].props.disabled, true);
+  assert.deepEqual(h.requests, [["can3", 5_000_000, 10, true, 1_000_000]]);
+});
 
 for (const damiao of [false, true]) {
   test(`${damiao ? "DAMIAO" : "CANopen"} disconnect stays disabled during a protected operation`, async (t) => {

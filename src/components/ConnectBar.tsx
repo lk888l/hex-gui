@@ -12,7 +12,7 @@ import {
 } from "../canProfile";
 import { parseNid } from "../format";
 import { useI18n } from "../i18n";
-import type { ConnectionInfo, MotorInfo } from "../types";
+import type { ConnectionInfo, DamiaoModel, MotorInfo } from "../types";
 
 // Linux uses SocketCAN (`can0`); macOS/Windows have no SocketCAN, so they
 // default to the cross-platform gs_usb / candleLight adapter on channel 0.
@@ -30,6 +30,8 @@ export function ConnectBar({
   devices,
   disconnectDisabled = false,
   damiao = false,
+  damiaoModel = "DM-J4310-2EC",
+  onDamiaoModelChange,
 }: {
   connected: boolean;
   onChange: (connected: boolean) => void;
@@ -37,6 +39,8 @@ export function ConnectBar({
   devices: MotorInfo[];
   disconnectDisabled?: boolean;
   damiao?: boolean;
+  damiaoModel?: DamiaoModel;
+  onDamiaoModelChange?: (model: DamiaoModel) => void;
 }) {
   const { message } = App.useApp();
   const { t, lang } = useI18n();
@@ -102,6 +106,20 @@ export function ConnectBar({
   return (
     <div style={{ width: "100%" }}>
       <Space className="connect-bar" wrap size={[8, 8]}>
+        {damiao && <>
+          <span className="connect-bar__label">{lang === "zh" ? "电机型号" : "Motor model"}</span>
+          <Select
+            aria-label={lang === "zh" ? "电机型号" : "Motor model"}
+            style={{ width: 190 }}
+            value={damiaoModel}
+            disabled={connected || busy}
+            onChange={onDamiaoModelChange}
+            options={[
+              { value: "DM-J4310-2EC", label: "DM-J4310-2EC" },
+              { value: "DM-H3510", label: "DM-H3510" },
+            ]}
+          />
+        </>}
         <span className="connect-bar__label">{t("bus")}</span>
         <Input
           style={{ width: 140 }}
@@ -170,6 +188,16 @@ export function ConnectBar({
         {connectionInfo && <LinkProfileTags info={connectionInfo} />}
       </Space>
 
+      {damiao && (
+        <Typography.Paragraph type="secondary" style={{ margin: "8px 0 0" }}>
+          {lang === "zh"
+            ? "连接前选择总线上电机的型号；CAN 反馈不包含型号信息，不会自动识别。更换型号请先断开 CAN。"
+            : "Select the motor model before connecting; CAN feedback does not identify the model. Disconnect CAN before changing models."}
+          {damiaoModel === "DM-H3510" && (lang === "zh"
+            ? " H3510：额定 24 V，供电不低于 15 V，仍须高于电机设定的欠压阈值；额定 / 峰值转矩 0.1 / 0.454 N·m。"
+            : " H3510: rated 24 V, supply at least 15 V and above the configured undervoltage threshold; rated / peak torque 0.1 / 0.454 N·m.")}
+        </Typography.Paragraph>
+      )}
       {damiao && !gsUsb && (
         <Typography.Paragraph type="secondary" style={{ margin: "8px 0 0" }}>
           {lang === "zh"

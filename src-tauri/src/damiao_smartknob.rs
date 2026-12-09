@@ -594,6 +594,7 @@ mod tests {
         let session = DamiaoSession::start(
             bus.clone(),
             DamiaoConfig {
+                model: crate::damiao::DamiaoModel::DmH3510,
                 motor_id: 1,
                 master_id: 0,
                 mode: DamiaoMode::Mit,
@@ -658,6 +659,7 @@ mod tests {
         let session = DamiaoSession::start(
             bus.clone(),
             DamiaoConfig {
+                model: crate::damiao::DamiaoModel::DmH3510,
                 motor_id: 1,
                 master_id: 0,
                 mode: DamiaoMode::PositionVelocity,
@@ -695,6 +697,7 @@ mod tests {
         let session = DamiaoSession::start(
             bus.clone(),
             DamiaoConfig {
+                model: crate::damiao::DamiaoModel::DmH3510,
                 motor_id: 1,
                 master_id: 0,
                 mode: DamiaoMode::Mit,

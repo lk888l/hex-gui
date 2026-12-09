@@ -21,9 +21,9 @@ use tauri::State;
 use crate::backend;
 use crate::can_lease::{CanOwner, CanTransportGate};
 use crate::damiao::{
-    register_definition, DamiaoBitrateState, DamiaoConfig, DamiaoDiscoveredDevice, DamiaoDiscovery,
-    DamiaoIdChangeResult, DamiaoMode, DamiaoRegisterDefinition, DamiaoRegisterReading,
-    DamiaoRegisterWriteResult, DamiaoSession, DamiaoState, DamiaoTarget, REGISTERS,
+    register_catalog, DamiaoBitrateState, DamiaoConfig, DamiaoDiscoveredDevice, DamiaoDiscovery,
+    DamiaoIdChangeResult, DamiaoMode, DamiaoModel, DamiaoRegisterDefinition, DamiaoRegisterReading,
+    DamiaoRegisterWriteResult, DamiaoSession, DamiaoState, DamiaoTarget,
 };
 use crate::diag::{EventsSnapshot, LogLine};
 use crate::dto::{
@@ -1589,7 +1589,7 @@ pub async fn get_status(state: State<'_, AppState>, nid: u8) -> CmdResult<LiveSt
 }
 
 // ---------------------------------------------------------------------------
-// DAMIAO DM-J4310-2EC V1.1 direct-CAN control
+// DAMIAO DM-J4310-2EC / DM-H3510 direct-CAN control
 
 #[tauri::command]
 pub async fn damiao_list_devices(
@@ -1809,8 +1809,33 @@ pub async fn damiao_set_motor_id(
 }
 
 #[tauri::command]
-pub fn damiao_list_registers() -> Vec<DamiaoRegisterDefinition> {
-    REGISTERS.to_vec()
+pub fn damiao_list_registers(model: Option<DamiaoModel>) -> Vec<DamiaoRegisterDefinition> {
+    register_catalog(model.unwrap_or_default()).to_vec()
+}
+
+#[cfg(test)]
+mod damiao_register_tests {
+    use super::*;
+
+    #[test]
+    fn register_lists_default_to_j4310_and_allow_model_selection_without_a_connection() {
+        let legacy = damiao_list_registers(None);
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::to_value(damiao_list_registers(Some(DamiaoModel::DmJ4310))).unwrap()
+        );
+        assert_eq!(legacy.len(), 49);
+        assert!(legacy.iter().any(|entry| entry.address == 0x25));
+        assert!(legacy.iter().any(|entry| entry.address == 0x38));
+        let h3510 = damiao_list_registers(Some(DamiaoModel::DmH3510));
+        assert_eq!(h3510.len(), 45);
+        assert!(h3510
+            .iter()
+            .any(|entry| entry.address == 0x36 && entry.name == "m_off"));
+        assert!(!h3510
+            .iter()
+            .any(|entry| matches!(entry.address, 0x25 | 0x38 | 0x3B..=0x41)));
+    }
 }
 
 #[tauri::command]
@@ -1833,9 +1858,9 @@ pub async fn damiao_write_register(
     address: u8,
     value: f64,
 ) -> CmdResult<DamiaoRegisterWriteResult> {
-    let definition = register_definition(address).map_err(err)?;
-    let raw = definition.encode(value).map_err(err)?;
     let session = damiao_session(&state, motor_id).await?;
+    let definition = session.register_definition(address).map_err(err)?;
+    let raw = definition.encode(value).map_err(err)?;
     // Reuse the complete app-level transactions, including collision checks,
     // session-map migration, discovery suspension and bitrate reconnection.
     if address == 0x08 {
@@ -3007,6 +3032,7 @@ pub async fn smartknob_start(
             let session = DamiaoSession::start(
                 feature_bus.clone(),
                 DamiaoConfig {
+                    model: DamiaoModel::DmH3510,
                     motor_id,
                     master_id: device.feedback_can_id.unwrap_or(0),
                     mode: DamiaoMode::Mit,

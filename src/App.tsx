@@ -27,7 +27,7 @@ import { DamiaoMotorPanel } from "./components/DamiaoMotorPanel";
 import { RollerCanControlPanel } from "./components/RollerCanControlPanel";
 import { TutorialModal, TUTORIALS } from "./components/Tutorial";
 import { canDfuApi, hpmDfuApi } from "./dfuApi";
-import type { MotorInfo } from "./types";
+import type { DamiaoModel, MotorInfo } from "./types";
 import "./App.css";
 
 type Tool =
@@ -72,6 +72,7 @@ export default function App() {
   // locked until the backend command has actually returned.
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [damiaoBusy, setDamiaoBusy] = useState(false);
+  const [damiaoModel, setDamiaoModel] = useState<DamiaoModel>("DM-J4310-2EC");
   const [calibrationBusy, setCalibrationBusy] = useState(false);
   const [calibrationUpdateBusy, setCalibrationUpdateBusy] = useState(false);
 
@@ -305,6 +306,8 @@ export default function App() {
             <div className="app-command-dock__label">{t("connectionDock")}</div>
             <ConnectBar
               damiao={tool === "damiao"}
+              damiaoModel={damiaoModel}
+              onDamiaoModelChange={setDamiaoModel}
               connected={connected}
               onChange={onConnChange}
               broadcastHeartbeat={needsHeartbeat}
@@ -352,7 +355,7 @@ export default function App() {
           ) : tool === "canalyzer" ? (
             <CanAnalyzerPanel />
           ) : tool === "damiao" ? (
-            <DamiaoMotorPanel connected={connected} onBusyChange={setDamiaoBusy} />
+            <DamiaoMotorPanel key={damiaoModel} model={damiaoModel} connected={connected} onBusyChange={setDamiaoBusy} />
           ) : tool === "rollercanControl" ? (
             <RollerCanControlPanel connected={connected} />
           ) : tool === "dfu" ? (

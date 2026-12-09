@@ -6,7 +6,9 @@ export type MotorMode =
   | "Torque"
   | "Mit";
 
-// DAMIAO DM-J4310-2EC direct-CAN protocol (not CiA 402).
+// DAMIAO direct-CAN protocol (not CiA 402). The model is selected by the user,
+// not inferred from the shared CAN feedback format.
+export type DamiaoModel = "DM-J4310-2EC" | "DM-H3510";
 export type DamiaoMode = "Unspecified" | "Mit" | "PositionVelocity" | "Velocity" | "ForcePosition";
 
 export interface DamiaoRegisterDefinition {
@@ -41,6 +43,7 @@ export interface DamiaoRegisterWriteResult {
 }
 
 export interface DamiaoConfig {
+  model: DamiaoModel;
   motor_id: number;
   master_id: number;
   mode: DamiaoMode;
@@ -78,6 +81,7 @@ export type DamiaoTarget =
   | { kind: "ForcePosition"; position_rad: number; velocity_rad_s: number; current_limit_ratio: number };
 
 export interface DamiaoState {
+  model: DamiaoModel;
   attached: boolean;
   requires_reconnect: boolean;
   motor_id: number;
@@ -116,6 +120,8 @@ export interface DamiaoBitrateState {
   can_fd: boolean;
   acknowledged: boolean;
   requires_reconnect: boolean;
+  read_attempts?: number;
+  link_warning?: string | null;
 }
 
 export interface DamiaoIdChangeResult {
