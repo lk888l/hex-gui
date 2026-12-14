@@ -142,6 +142,8 @@ pub struct AppState {
     /// The running IMU session, if started. At most one at a time; it streams
     /// the selected IMU's TPDO1 and publishes a snapshot for the UI to poll.
     pub imu: Mutex<Option<crate::imu::ImuManager>>,
+    /// Standalone Classic CANopen monitor; owns a bus independently of the FD IMU.
+    pub hex_imu: Mutex<Option<crate::hex_imu::HexImuSession>>,
     /// Direct DAMIAO protocol sessions keyed by motor CAN ID. All sessions
     /// borrow the same manager-owned CAN bus, so one adapter can control
     /// several DM-J4310-2EC V1.1 motors independently.

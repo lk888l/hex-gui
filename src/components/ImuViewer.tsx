@@ -3,7 +3,8 @@
 // Z-up scene with a fixed world gravity arrow (down) for reference, so you can
 // read tilt and yaw at a glance. The quaternion is [w, x, y, z]; three.js wants
 // (x, y, z, w).
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
@@ -12,7 +13,9 @@ interface Props {
 }
 
 export function ImuViewer({ quaternion }: Props) {
+  const { lang } = useI18n();
   const mountRef = useRef<HTMLDivElement>(null);
+  const [unavailable, setUnavailable] = useState(false);
   // Latest quaternion, read inside the render loop (smooth, render-cadence
   // independent). Updated every render without re-running the init effect.
   const quatRef = useRef<[number, number, number, number]>([1, 0, 0, 0]);
@@ -28,7 +31,14 @@ export function ImuViewer({ quaternion }: Props) {
     const camera = new THREE.PerspectiveCamera(50, W / H, 0.01, 100);
     camera.position.set(2.4, -2.8, 1.9);
     camera.up.set(0, 0, 1); // Z-up
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+    } catch {
+      // A WebView without WebGL can still display the numerical attitude.
+      setUnavailable(true);
+      return;
+    }
     renderer.setSize(W, H);
     renderer.setPixelRatio(window.devicePixelRatio);
     mount.appendChild(renderer.domElement);
@@ -101,5 +111,11 @@ export function ImuViewer({ quaternion }: Props) {
     };
   }, []);
 
-  return <div ref={mountRef} style={{ width: "100%", height: 320, borderRadius: 8, overflow: "hidden" }} />;
+  return (
+    <div ref={mountRef} style={{ width: "100%", height: 320, borderRadius: 8, overflow: "hidden" }}>
+      {unavailable && (lang === "zh"
+        ? "此设备无法显示 WebGL 三维视图，仍可查看姿态数值。"
+        : "WebGL is unavailable. The numerical attitude is still available.")}
+    </div>
+  );
 }

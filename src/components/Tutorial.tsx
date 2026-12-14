@@ -373,6 +373,22 @@ export const TUTORIALS: Record<string, Slide[]> = {
   hopea3: placeholderSlides("hopea3"),
   lift: LIFT_SLIDES,
   smartknob: SMARTKNOB_SLIDES,
+  hexImu: [
+    {
+      title: { en: "1 · Select the sensor", zh: "1 · 选择传感器" },
+      body: {
+        en: "Enter the Classic CAN interface (default can2 on Linux, gs_usb0 elsewhere) and the sensor's node ID (default 0x10). Start listens for its heartbeat and reads its three scale factors. No ROS installation is needed.",
+        zh: "输入经典 CAN 接口（Linux 默认 can2，其他平台默认 gs_usb0）和传感器节点 ID（默认 0x10）。点击「启动」后会等待该节点的心跳并读取三个比例系数，无需安装 ROS。",
+      },
+    },
+    {
+      title: { en: "2 · Inspect the stream", zh: "2 · 查看数据流" },
+      body: {
+        en: "A sample needs all four TPDOs. Rotate the sensor to see its attitude and three-axis readings change. Stop releases the adapter and requests Pre-Operational only if this monitor started the stream.",
+        zh: "每份样本由四个 TPDO 组成。转动传感器可观察姿态和三轴读数。停止后会释放适配器；仅当本工具启动了数据流时，才请求节点回到预运行状态。",
+      },
+    },
+  ],
   zenoh: placeholderSlides("zenoh"),
   arm: placeholderSlides("arm"),
   config: placeholderSlides("config"),

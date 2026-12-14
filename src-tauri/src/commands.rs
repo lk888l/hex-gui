@@ -405,6 +405,7 @@ async fn disconnect_v1_4_locked(state: &AppState, stop_lift: bool) -> CmdResult<
     if let Some(app) = state.imu.lock().await.take() {
         app.stop().await;
     }
+    stop_hex_imu_session(state).await?;
     // The analyzer owns its own bus, so stop it unconditionally (it may be the
     // only thing running — the user never called the manager-based connect()).
     if let Some(app) = state.analyzer.lock().await.take() {
@@ -2665,6 +2666,62 @@ pub async fn imu_yaw_reset(state: State<'_, AppState>) -> CmdResult<()> {
         .as_ref()
         .ok_or_else(|| "IMU not running".to_string())?;
     app.yaw_reset().await.map_err(err)
+}
+
+// Classic hex_imu has its own CAN session. Opening the motor manager would
+// unnecessarily probe other nodes and request CAN FD on gs_usb adapters.
+#[tauri::command]
+pub async fn hex_imu_start(
+    state: State<'_, AppState>,
+    can_gate: State<'_, CanTransportGate>,
+    spec: String,
+    nid: u8,
+) -> CmdResult<()> {
+    crate::can_node_policy::check(nid)?;
+    let mut slot = state.hex_imu.lock().await;
+    if state.shutdown_requested.load(Ordering::Acquire)
+        || state.lift_close_in_progress.load(Ordering::Acquire)
+    {
+        return Err("application is closing".into());
+    }
+    if slot.is_some() {
+        return Err("Hex IMU monitor already open; stop it first".into());
+    }
+    let lease = can_gate.try_acquire(CanOwner::HexImu)?;
+    let bus = backend::open_classic_1m_bus(spec.trim(), lease)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    *slot = Some(
+        crate::hex_imu::HexImuSession::start(bus, nid)
+            .await
+            .map_err(|e| format!("{e:#}"))?,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn hex_imu_get_state(
+    state: State<'_, AppState>,
+) -> CmdResult<crate::hex_imu::HexImuSnapshot> {
+    let slot = state.hex_imu.lock().await;
+    let session = slot.as_ref().ok_or("Hex IMU monitor is not running")?;
+    if let Some(reason) = session.stream_error() {
+        return Err(reason);
+    }
+    Ok(session.snapshot())
+}
+
+pub(crate) async fn stop_hex_imu_session(state: &AppState) -> CmdResult<()> {
+    let mut slot = state.hex_imu.lock().await;
+    if let Some(session) = slot.take() {
+        session.stop().await.map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn hex_imu_stop(state: State<'_, AppState>) -> CmdResult<()> {
+    stop_hex_imu_session(&state).await
 }
 
 // ───────────────────────────── CAN Analyzer ─────────────────────────────

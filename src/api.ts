@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ArmInfo, ArmUrdf, AuthenticityDeviceView, AuthenticityOnlineStatus, AuthenticityRegistrationResult, AuthenticityTarget, BaseInfo, BaseLimitsDto, CalibrationUpdatePersistedResult, CalibrationUpdatePrepared, CalibrationUpdatePreview, CalibrationUpdatePreviewRequest, CalibrationUpdateVerifyRequest, CalibrationUpdateWriteRequest, CalibrationUpdateWriteResult, CanAggReply, CanAnalyzerStatus, CanBusHealth, CanFilterSpec, CanSendSpec, CanTraceReply, ConfigGetDto, ConfigSetResult, ConfigValidateResult, ConnectionInfo, ControllerInfo, DeviceSettingsRequest, DeviceSettingsResult, EventsSnapshot, FrictionCalibrationRequest, FrictionCalibrationView, Hopea3InitProgress, Hopea3State, ImuState, KnobConfig, LiftFactoryCalibrationResult, LiftState, LiveState, LogLine, MeowCanSettingsRequest, MeowMotorSnapshot, MeowMotorTarget, MeowProfileLimits, MotorInfo, MotorMode, MotorTarget, RestartResult, TorqueCalibrationRequest, TorqueCalibrationView, ZenohArmState, ZenohBaseState, LiftRobotInfo, ZenohLiftState, EeInfo, RobotNode, ZenohEeState, SceneRobot, ConsoleUrdf, MountEdge, HardwareSnapshot, WifiController, WifiJob, WifiSavedNetwork, WifiScanEntry, WifiStatus, DiscoveredController, ScopeCandidate } from "./types";
 import type {
+  HexImuSnapshot,
   DamiaoConfig,
   DamiaoBitrateState,
   DamiaoIdChangeResult,
@@ -288,7 +289,12 @@ export const api = {
   smartknobSetTelemetry: (telemetry: SmartKnobTelemetry) =>
     invoke<void>("smartknob_set_telemetry", { telemetry }),
 
-  // IMU
+  // Standalone Classic CANopen hex_imu
+  hexImuStart: (spec: string, nid: number) => invoke<void>("hex_imu_start", { spec, nid }),
+  hexImuStop: () => invoke<void>("hex_imu_stop"),
+  hexImuGetState: () => invoke<HexImuSnapshot>("hex_imu_get_state"),
+
+  // CAN-FD IMU in Motor Control
   imuStart: (nid: number) => invoke<void>("imu_start", { nid }),
   imuStop: () => invoke<void>("imu_stop"),
   imuGetState: () => invoke<ImuState>("imu_get_state"),

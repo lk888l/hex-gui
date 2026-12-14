@@ -10,21 +10,11 @@ import ReactECharts from "echarts-for-react";
 import { api, errMsg } from "../api";
 import { useI18n } from "../i18n";
 import { nid2hex } from "../format";
+import { quatToEuler } from "../hexImuMath";
 import { useImuTelemetry, type ImuSample } from "../useImuTelemetry";
 import { ImuViewer } from "./ImuViewer";
 import type { MotorInfo } from "../types";
 
-const RAD2DEG = 180 / Math.PI;
-
-/** Quaternion [w,x,y,z] → roll/pitch/yaw in degrees (aerospace ZYX). */
-function quatToEuler([w, x, y, z]: [number, number, number, number]) {
-  const roll = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
-  let sp = 2 * (w * y - z * x);
-  sp = Math.max(-1, Math.min(1, sp));
-  const pitch = Math.asin(sp);
-  const yaw = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
-  return { roll: roll * RAD2DEG, pitch: pitch * RAD2DEG, yaw: yaw * RAD2DEG };
-}
 
 const AXIS_COLORS = ["#ff6b6b", "#2ecc71", "#4f8cff"]; // x, y, z
 

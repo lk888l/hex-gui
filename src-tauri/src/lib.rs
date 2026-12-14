@@ -20,6 +20,7 @@ mod dfu_release;
 mod diag;
 mod dto;
 mod friction_calibration;
+mod hex_imu;
 mod hopea3;
 mod hpm_dfu;
 mod hpm_v3_can;
@@ -112,6 +113,13 @@ fn request_safe_close(window: tauri::Window) {
                 "lift stop on close timed out after {} ms; exiting anyway (firmware fails safe)",
                 LIFT_CLOSE_STOP_BUDGET.as_millis()
             ),
+        }
+        match tokio::time::timeout(SAFE_SHUTDOWN_BUDGET, commands::stop_hex_imu_session(&state))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("Hex IMU cleanup on close: {e}"),
+            Err(_) => log::warn!("Hex IMU cleanup timed out on close"),
         }
         handle.exit(0);
     });
@@ -374,6 +382,9 @@ pub fn run() {
             commands::smartknob_get_state,
             commands::smartknob_set_custom_config,
             commands::smartknob_set_telemetry,
+            commands::hex_imu_start,
+            commands::hex_imu_stop,
+            commands::hex_imu_get_state,
             commands::imu_start,
             commands::imu_stop,
             commands::imu_get_state,

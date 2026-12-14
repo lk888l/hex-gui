@@ -327,6 +327,25 @@ bus with the right settings:
   USB keeps exact `0x0100 → gcan` legacy `.hpmota/2` / development `.bin`
   compatibility alongside V3. An upgrade ACK does not prove application health.
   See [CAN entry and recovery limits](docs/can-update-entry.md).
+- **Hex IMU Monitor** (Raw CAN Bus Application) — standalone monitor for the
+  Classic CANopen `hex_imu`, distinct from the CAN-FD IMU in Motor Control.
+  Select the interface (`can2` by default on Linux; `gs_usb0` elsewhere) and
+  node (`0x10` by default), then **Start**. SocketCAN uses system timing;
+  gs_usb opens in Classic CAN at 1 Mbit/s. The monitor waits for the selected
+  heartbeat, reads the three scale factors (`0x6001:01`–`0x6003:01`), then
+  requests Operational only if needed. It assembles TPDO1–4 into a WXYZ
+  quaternion plus three-axis gyro (rad/s), acceleration (m/s²) and magnetic
+  field (T). Magnetic heading is tilt-compensated and separate from quaternion
+  yaw. No ROS or motor discovery is required. **Stop** releases the adapter
+  and requests Pre-Operational only for a stream this monitor started. If the
+  node reboots or its heartbeat is lost, stop and start a fresh session. No
+  calibration or persistent device settings are written.
+
+  To run the opt-in bench test on that sensor at `0x10` (starts the stream
+  if necessary, samples for two seconds, then detaches):
+  ```sh
+  HEX_IMU_CAN_IFACE=can2 cargo test --manifest-path src-tauri/Cargo.toml --lib hex_imu::tests::hardware_stream -- --ignored --exact --nocapture
+  ```
 - **Lift (Raw CAN)** — direct CANopen commissioning for one `lift-driver`
   node (default `0x14`) on the already-open bus. Attach is observation-only:
   it reads identity, nameplate/CRC, effective limits, heartbeat, TPDOs and SDO

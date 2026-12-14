@@ -663,6 +663,24 @@ export interface ImuState {
   counter: number;
 }
 
+/** Classic CANopen hex_imu, distinct from the CAN-FD motor sidebar IMU. */
+export interface HexImuSnapshot {
+  node_id: number;
+  heartbeat: number | null;
+  heartbeat_age_ms: number | null;
+  sample_age_ms: number | null;
+  /** Complete four-PDO sets received by this host session, not UI polls. */
+  samples: number;
+  /** Multipliers per raw count: gyro, acceleration, magnetic field. */
+  scales: [number, number, number];
+  sample: {
+    quaternion: [number, number, number, number]; // W, X, Y, Z
+    gyro: [number, number, number];
+    accel: [number, number, number];
+    mag: [number, number, number];
+  } | null;
+}
+
 export interface Measurements {
   position_rev: number | null;
   velocity_rev_per_s: number | null;

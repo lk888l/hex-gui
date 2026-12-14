@@ -10,6 +10,7 @@ import { Sidebar } from "./components/Sidebar";
 import { MotorDetail } from "./components/MotorDetail";
 import { MeowMotorPanel } from "./components/MeowMotorPanel";
 import { ImuPanel } from "./components/ImuPanel";
+import { HexImuPanel } from "./components/HexImuPanel";
 import { DeviceSettingsTool } from "./components/DeviceSettingsTool";
 import { MotorFrictionCalibrationPanel } from "./components/MotorFrictionCalibrationPanel";
 import { MotorTorqueCalibrationPanel } from "./components/MotorTorqueCalibrationPanel";
@@ -38,6 +39,7 @@ type Tool =
   | "hopea3"
   | "lift"
   | "smartknob"
+  | "hexImu"
   | "zenoh"
   | "arm"
   | "liftApi"
@@ -74,6 +76,7 @@ export default function App() {
   // locked until the backend command has actually returned.
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [damiaoBusy, setDamiaoBusy] = useState(false);
+  const [hexImuBusy, setHexImuBusy] = useState(false);
   const [calibrationBusy, setCalibrationBusy] = useState(false);
   const [calibrationUpdateBusy, setCalibrationUpdateBusy] = useState(false);
 
@@ -140,6 +143,7 @@ export default function App() {
   }, []);
 
   const switchTool = useCallback(async () => {
+    if (tool === "hexImu" && hexImuBusy) return;
     if (tool === "damiao" && damiaoBusy) {
       message.warning(t("settingsBusyLeave"));
       return;
@@ -166,12 +170,17 @@ export default function App() {
     try {
       if (tool === "dfu") {
         await Promise.all([hpmDfuApi.leave(), canDfuApi.leave(), recoveryApi.leave()]);
+      } else if (tool === "hexImu") {
+        setHexImuBusy(true);
+        await api.hexImuStop();
       } else {
         await api.disconnect();
       }
     } catch (e) {
       message.error(`${t("disconnectFailed")}: ${errMsg(e)}`);
       return;
+    } finally {
+      if (tool === "hexImu") setHexImuBusy(false);
     }
     setConnected(false);
     setSelectedNid(null);
@@ -179,7 +188,7 @@ export default function App() {
     setDevices([]);
     setTutorialOpen(false);
     setTool(null);
-  }, [calibrationBusy, calibrationUpdateBusy, damiaoBusy, dfuBusy, message, settingsBusy, t, tool]);
+  }, [calibrationBusy, calibrationUpdateBusy, damiaoBusy, dfuBusy, hexImuBusy, message, settingsBusy, t, tool]);
 
   const onToggleLog = useCallback(
     async (nid: number, on: boolean, meowMotor = false) => {
@@ -215,6 +224,7 @@ export default function App() {
     hopea3: { title: t("toolHopeA3"), desc: t("toolHopeA3Desc") },
     lift: { title: t("toolLift"), desc: t("toolLiftDesc") },
     smartknob: { title: t("toolSmartKnob"), desc: t("toolSmartKnobDesc") },
+    hexImu: { title: t("toolHexImu"), desc: t("toolHexImuDesc") },
     zenoh: { title: t("toolBaseZenoh"), desc: t("toolBaseZenohDesc") },
     arm: { title: t("toolArmZenoh"), desc: t("toolArmZenohDesc") },
     config: { title: t("toolConfig"), desc: t("toolConfigDesc") },
@@ -247,6 +257,7 @@ export default function App() {
     tool !== "hopea3" &&
     tool !== "lift" &&
     tool !== "smartknob" &&
+    tool !== "hexImu" &&
     tool !== "zenoh" &&
     tool !== "arm" &&
     tool !== "liftApi" &&
@@ -260,6 +271,7 @@ export default function App() {
     tool !== "damiao" &&
     tool !== "rollercanControl";
   const showConnectBar =
+    tool !== "hexImu" &&
     tool !== "console" &&
     tool !== "zenoh" &&
     tool !== "arm" &&
@@ -276,6 +288,7 @@ export default function App() {
             className="app-chrome__back"
             size="small"
             disabled={
+              (tool === "hexImu" && hexImuBusy) ||
               (tool === "dfu" && dfuBusy) ||
               (tool === "damiao" && damiaoBusy) ||
               (tool === "settings" && settingsBusy) ||
@@ -344,6 +357,8 @@ export default function App() {
             <LiftPanel connected={connected} />
           ) : tool === "smartknob" ? (
             <SmartKnobPanel connected={connected} />
+          ) : tool === "hexImu" ? (
+            <HexImuPanel controlsLocked={hexImuBusy} onBusyChange={setHexImuBusy} />
           ) : tool === "zenoh" ? (
             <ZenohPanel />
           ) : tool === "arm" ? (
@@ -504,6 +519,13 @@ function ToolPicker({ onPick }: { onPick: (t: Tool) => void }) {
         </ToolSection>
 
         <ToolSection title={t("catRawCanApp")} hint={t("catRawCanAppHint")}>
+          <ToolCard
+            title={t("toolHexImu")}
+            desc={t("toolHexImuDesc")}
+            tag="CANopen"
+            accent="cyan"
+            onClick={() => onPick("hexImu")}
+          />
           <ToolCard
             title={t("toolSmartKnob")}
             desc={t("toolSmartKnobDesc")}

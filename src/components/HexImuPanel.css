@@ -1,0 +1,53 @@
+.hex-imu-panel,
+.hex-imu-details {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.hex-imu-controls,
+.hex-imu-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px 20px;
+  margin: 0;
+}
+
+.hex-imu-controls label {
+  display: grid;
+  gap: 4px;
+}
+
+.hex-imu-controls input { width: 150px; }
+.hex-imu-panel .hex-imu-hint { margin: 8px 0 0; }
+.hex-imu-panel .hex-imu-invalid { color: var(--ant-color-error, #ff7875); }
+
+.hex-imu-details {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+}
+
+.hex-imu-panel dt,
+.hex-imu-panel caption,
+.hex-imu-hint { color: var(--tool-muted); }
+
+.hex-imu-panel dd {
+  margin: 2px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.hex-imu-panel table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.hex-imu-panel th,
+.hex-imu-panel td {
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--surface-border);
+  text-align: right;
+}
+
+.hex-imu-panel th:first-child,
+.hex-imu-panel caption { text-align: left; }

@@ -508,6 +508,11 @@ const STRINGS = {
     en: "Triple-omni mobile base: 3 motors, 500 Hz uncompressed-MIT velocity control over one shared CAN-FD RPDO + live odometry.",
     zh: "三全向轮移动底盘：3 电机，单帧共享 CAN-FD RPDO 的 500 Hz 非压缩 MIT 速度控制 + 实时里程计。",
   },
+  toolHexImu: { en: "Hex IMU Monitor", zh: "Hex IMU 监视器" },
+  toolHexImuDesc: {
+    en: "View live 3D attitude, angular velocity, acceleration and magnetic field from a Classic CANopen hex_imu.",
+    zh: "通过经典 CANopen 查看 hex_imu 的实时三维姿态、角速度、加速度和磁场。",
+  },
   toolSmartKnob: { en: "SmartKnob", zh: "智能旋钮" },
   toolSmartKnobDesc: {
     en: "One haptic-knob workspace for CANopen joint motors and Unit RollerCAN. Compatible knobs are discovered automatically; control stays on the PC or firmware as appropriate.",
